@@ -24,14 +24,23 @@ kickoff.sh loop
   │                             questions go to Telegram (qa.py); the loop waits for "Q<n> <answer>"
   │                             replies, records them, sets RUNNING, continues; exit 2 only without
   │                             Telegram or after ANSWER_WAIT_S. Answers and passes: log/judge.log
+  │   ANSWER_MODE=provisional -> a question the judge marks "Judge: proceed as proposed: ..." is answered
+  │                             with its own proposal, provisionally, and the loop goes on; the owner is
+  │                             told and confirms ("Q<n> ok") or overrules ("Q<n> <answer>") whenever:
+  │                             the chat is read before every run. An overruling adds a task that changes
+  │                             what was built on the proposal and reopens a milestone that was done
   ├── STATUS MILESTONE_DONE  -> archive PROGRESS.md, QUESTIONS.md, the pull request body and the
   │                             acceptance result under archive/<milestone>/ (+ a HISTORY.md line,
   │                             wrapped at 80 columns),
   │                             push the branch, open the pull request (gh), Telegram the URL, watch
   │                             its checks: a red check reopens the milestone (below); green waits
-  │                             for the merge, tags it milestone/<id>, then starts the next milestone of
+  │                             for the merge (MILESTONE_MERGE=squash, merge or rebase: the loop merges
+  │                             it itself), tags it milestone/<id>, then starts the next milestone of
   │                             MILESTONES.md on autoloop/<next> from the merged base branch with fresh
   │                             PROGRESS.md and QUESTIONS.md; exit 0 after the last one
+  │   LOCAL_GATE_BEFORE_PR=1  -> LOCAL_GATE runs on the finished milestone before the pull request is
+  │                             opened, once per state of the code; red reopens the milestone like a
+  │                             red check, without the round trip through CI
   │   red check on the PR     -> the failed job log is saved under log/ci-<milestone>-<sha>.log once the
   │                             run has ended (waited for up to CI_LOG_WAIT_S; after that the failed
   │                             job's own log is saved, which GitHub has before the run ends), a task
@@ -66,8 +75,9 @@ Dependabot   -> its pull requests on the base branch are looked at before every 
                 by default; report only tells the owner) and the base branch merged into the milestone branch,
                 pushed when the milestone's pull request is open; a red one goes to the judge once per head
                 commit (DEPENDABOT_TRIAGE=judge, prompts/dependabot.md): flaky has its failed jobs run again
-                once, broken or unclear is told to the owner with the judge's reason, and it is never merged
-                while red; one the merge failed on and a base branch that conflicts are told to the owner
+                once, broken or unclear is told to the owner with the judge's reason or, with
+                DEPENDABOT_RED=task, becomes the first open task of the milestone (the run finds the cause
+                and makes the update pass on the milestone branch), and it is never merged while red; one the merge failed on and a base branch that conflicts are told to the owner
                 once and left; one still being checked waits
 base branch  -> fetched before every run, on every poll while a milestone's pull request waits and every
                 MERGE_POLL_S while the loop waits for an answer: when it moved (a push, a pull request
@@ -168,8 +178,16 @@ request's facts to `prompts/dependabot.md`; the run changes nothing and ends
 with a `VERDICT:` line (`flaky`, `break` or `unsure`) and a `REASON:` line,
 which the wrapper reads from the run's result file. `flaky` has the failed
 jobs run again once (`gh run rerun --failed`): green is then merged like any
-other, red again is told to the owner. `break` and `unsure` are told to the
-owner with the reason, as is a run that names no verdict. The judge never
+other, red again is left. `break`, `unsure` and a run that names no verdict
+leave it too. What is left is told to the owner with the reason
+(`DEPENDABOT_RED=report`, the default) or made a task of the current
+milestone (`DEPENDABOT_RED=task`, written by `add_task.py` and placed before
+the first open task): its brief names the saved log and diff and the judge's
+reason, and has the run find the cause, write the update on the milestone
+branch and change what it needs to pass, so the update reaches the base
+branch with the milestone and Dependabot closes its pull request. One task
+per pull request; while the milestone is `MILESTONE_DONE` the task waits for
+the next one. The judge never
 merges, fixes or closes anything, and the log and the diff, which come from
 outside the repository, can move it to nothing more than that one re-run.
 Checks GitHub refused to start for billing are told to the owner without a
@@ -184,6 +202,43 @@ can list them, the commits since the last report, the judge's answers
 and passes since the last report, and the staging's services with whether
 each answers when the loop has one; `log/status.last` remembers when the
 last one went out.
+
+## Waiting less
+
+Four settings take the owner out of the loop's path; each is off by default.
+
+`ANSWER_MODE=provisional`: the judge prompt gains
+`prompts/judge-provisional.md`. For a question it passes to the owner the
+judge also decides whether going ahead on the question's own `Proposed:`
+line is cheap to undo (it stays inside the repository, contradicts no rule
+or fixed fact, needs nothing only the owner has, weakens no test or gate),
+and marks it `Judge: proceed as proposed: <why>`. The wrapper then records
+`Answer: Proceed as proposed: ... (provisional, <date>)` and a DECISIONS.md
+row ending in `(provisional)`, tells the owner, and the loop runs on. A
+question the judge marks `cannot answer` blocks as before. The owner's
+reply is read before every run and on every poll of a waiting pull request:
+`Q<n> ok` (or the button) confirms, any other `Q<n> <answer>` overrules: the
+answer and the row are replaced and a task, placed before the first open
+one and run on the planning model, reads the commits since the provisional
+answer and changes what follows the proposal; a milestone that was done is
+reopened for it. Provisional answers nobody confirmed are listed in the
+hourly report and kept in the next milestone's `QUESTIONS.md`, so a late
+reply still finds them.
+
+Every question sent to the chat carries an "Accept proposed" button when it
+has a `Proposed:` line; one tap answers it.
+
+`MILESTONE_MERGE=squash` (or `merge`, `rebase`): the loop merges the
+milestone's pull request itself once the checks of its head are green (or
+the local gate, when GitHub refused CI), and starts the next milestone. A
+merge GitHub refuses (a required review, a forbidden method) is told once
+and waited for. A red check never merges.
+
+`LOCAL_GATE_BEFORE_PR=1`: `LOCAL_GATE` runs on the finished milestone before
+the pull request is opened. Red reopens the milestone with the same fix
+task a red check gets; green is remembered for that state of the code.
+
+`DEPENDABOT_RED=task`: see "Models and runs" above.
 
 ## The staging: the services while the loop runs
 
@@ -317,11 +372,13 @@ defined.
 | `kickoff.sh` | the loop: settings, stage choice, invocation, the judge, usage-limit wait, no-progress guard, branch; sources `lib/` |
 | `lib/milestone.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh` | the milestone's files and pull request; the checks of the pull request and the fix task; Dependabot's pull requests; the staging |
 | `telegram.sh` | `send <text>`, `status`, `status-text`, `photo`, `video`, `file`; silent no-op without a token |
-| `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping |
+| `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping, `provisional`, `poll` and `carry` for provisional answers |
+| `add_task.py` | writes a task of the wrapper's own into PROGRESS.md: a red Dependabot pull request, an overruled provisional answer |
 | `ci_task.py` | writes the "Make CI green" task into PROGRESS.md when a pull request check fails; its acceptance is `CI_FIX_ACCEPTANCE` and then the innermost failed make target of each failed job |
 | `progress.py` | reads PROGRESS.md for the wrapper and the status report: a header field, the task counts, the next stage, a task field outside a task, the next task's model |
 | `result.py` | reads a run's JSON result file for the wrapper: its text, the one-line reason, the outcome (ok, usage limit with the reset time, not logged in, error) and a triage run's verdict |
 | `prompts/judge.md` | the judge's prompt; a project's `prompts/judge.md` replaces it |
+| `prompts/judge-provisional.md` | appended to the judge's prompt with `ANSWER_MODE=provisional`; a project's file of that name replaces it |
 | `prompts/dependabot.md` | the judge's prompt for a red pull request of Dependabot; a project's `prompts/dependabot.md` replaces it |
 | `hooks/guard.sh` | PreToolUse guard for Bash; sources the project's `hooks/rules.sh` |
 | `autoloop.env.example` | every setting with its default |
@@ -331,7 +388,8 @@ defined.
 
 ## What the human does
 
-Answer the questions the judge passed on, in the chat, as `Q1 <answer>`;
+Answer the questions the judge passed on, in the chat, as `Q1 <answer>` or
+with the "Accept proposed" button;
 the wrapper records them and resumes (answering in the files by hand still
 works, with a restart). Read the judge's answers in the hourly report or in
 `QUESTIONS.md` and overrule one by editing its `Answer:` line and the
@@ -342,7 +400,10 @@ with one concurrency group per branch produces, is not counted; a red
 check means the milestone is not done: the loop reopens it with a fix task
 and pushes again; it never asks for a merge while CI is red) and waits for
 the merge, then starts the next milestone by itself; closing the pull
-request unmerged stops the loop. Dependabot's pull requests are the loop's
+request unmerged stops the loop. With the settings of "Waiting less" the
+loop merges a green milestone itself and goes ahead on the proposals the
+judge calls cheap to undo: what is left to the human is to confirm or
+overrule those, and to answer the questions the judge holds back. Dependabot's pull requests are the loop's
 too: one whose checks are green is merged for you (`DEPENDABOT_MERGE`,
 squash by default; `report` leaves the merge to you, `ignore` leaves them
 all alone) and the base branch is merged into the milestone branch, as it

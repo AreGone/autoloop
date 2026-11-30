@@ -84,7 +84,7 @@ send_file() {
 #######################################
 status_text() {
   cd "${REPO_ROOT}"
-  local status milestone open prog done_ verifying reopened branch commits since judge dependabot="" staging=""
+  local status milestone open prog done_ verifying reopened branch commits since judge dependabot="" staging="" provisional
   status="$(python3 -I "${HERE}/progress.py" PROGRESS.md field STATUS)"
   milestone="$(python3 -I "${HERE}/progress.py" PROGRESS.md field MILESTONE)"
   # The tasks by state, and the done ones whose verified: field is still empty (the verify run is pending on them).
@@ -95,6 +95,9 @@ status_text() {
   # head stops reading early; the writer's broken pipe must not fail the report under pipefail.
   commits="$(git log --since="@${since}" --format='- %s' 2>/dev/null | head -8 || true)"
   judge="$(python3 -I "${HERE}/qa.py" judge-log --since "${since}" 2>/dev/null | head -8 || true)"
+  # The provisional answers the owner has neither confirmed nor overruled.
+  provisional="$(python3 -I "${HERE}/qa.py" list --ids --provisional 2>/dev/null || true)"
+  [[ -z "${provisional}" ]] || provisional="provisional answers awaiting your ok or your answer: Q${provisional// /, Q}"$'\n'
   if command -v gh >/dev/null 2>&1; then
     dependabot="$(gh pr list --app dependabot --state open --base "${BASE_BRANCH:-main}" --json number --jq length 2>/dev/null || true)"
   fi
@@ -121,9 +124,9 @@ PY
 )"
     [[ -z "${staging}" ]] || staging="staging: ${staging}"$'\n'
   fi
-  printf 'autoloop %s | %s | %s\nopen %s, in progress %s, reopened %s, done %s (verifying %s)%s\ncommits since the last report:\n%s\njudge:\n%s\n%s' \
+  printf 'autoloop %s | %s | %s\nopen %s, in progress %s, reopened %s, done %s (verifying %s)%s\ncommits since the last report:\n%s\njudge:\n%s\n%s%s' \
     "${milestone}" "${status}" "${branch}" "${open}" "${prog}" "${reopened}" "${done_}" "${verifying}" \
-    "${dependabot:+; Dependabot PRs open: ${dependabot}}" "${commits:-- none}" "${judge:-- nothing answered or passed}" "${staging}"
+    "${dependabot:+; Dependabot PRs open: ${dependabot}}" "${commits:-- none}" "${judge:-- nothing answered or passed}" "${provisional}" "${staging}"
 }
 
 #######################################

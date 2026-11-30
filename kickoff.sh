@@ -4,10 +4,13 @@
 # PROGRESS.md as the state the runs share and git commits as checkpoints.
 # A blocked loop first asks the judge run (a strong model) to answer the open
 # questions from the project's documents; what it cannot answer goes to the
-# owner over Telegram. Dependabot's pull requests on the base branch are looked
+# owner over Telegram. With ANSWER_MODE=provisional the loop does not wait on a question the judge
+# calls safe to go ahead on: it takes the question's own proposal as a provisional answer, which the
+# owner confirms or overrules later. Dependabot's pull requests on the base branch are looked
 # at between runs: a green one is merged and brought into the milestone branch,
 # a red one is triaged by the judge (flaky: its failed jobs run again once;
-# broken or unclear: told to the owner with the judge's reason). With
+# broken or unclear: told to the owner with the judge's reason, or with DEPENDABOT_RED=task made a
+# task of the milestone, so the loop finds the cause and makes the update pass). With
 # STAGING_UP set, the project's services run next to the loop on free ports
 # (a staging), started with the loop and brought up to date after every
 # commit, so that the owner can open what it builds.
@@ -69,6 +72,16 @@ readonly LIMIT_SLEEP_DEFAULT_S="${LIMIT_SLEEP_DEFAULT_S:-1800}"
 readonly LIMIT_SLEEP_MAX_S="${LIMIT_SLEEP_MAX_S:-10800}"
 readonly LIMIT_NOTIFY_HOURS="${LIMIT_NOTIFY_HOURS:-6}"
 readonly ANSWER_WAIT_S="${ANSWER_WAIT_S:-604800}"
+# wait: a question the judge passes to the owner blocks the loop until it is answered. provisional: one
+# the judge marks "proceed as proposed" is answered with its own proposal and the loop goes on; the owner
+# confirms or overrules it later, and an overruling becomes a task.
+readonly ANSWER_MODE="${ANSWER_MODE:-wait}"
+# wait: the milestone's pull request is merged by a person. squash, merge or rebase: the loop merges it
+# with that method once its checks are green and starts the next milestone.
+readonly MILESTONE_MERGE="${MILESTONE_MERGE:-wait}"
+# 1: LOCAL_GATE runs on the finished milestone before its pull request is opened; red reopens the
+# milestone with a fix task, as a red check would, without the round trip through CI.
+readonly LOCAL_GATE_BEFORE_PR="${LOCAL_GATE_BEFORE_PR:-0}"
 readonly MERGE_POLL_S="${MERGE_POLL_S:-600}"
 readonly CHECK_POLL_S="${CHECK_POLL_S:-120}"
 readonly CI_REOPEN_LIMIT="${CI_REOPEN_LIMIT:-3}"
@@ -81,6 +94,9 @@ readonly LOCAL_GATE_TIMEOUT_S="${LOCAL_GATE_TIMEOUT_S:-7200}"
 readonly DEPENDABOT_MERGE="${DEPENDABOT_MERGE:-squash}"
 # Who looks at a red Dependabot pull request first: judge (a judge run triages it) or off (the owner is told).
 readonly DEPENDABOT_TRIAGE="${DEPENDABOT_TRIAGE:-judge}"
+# What becomes of a red one that running again does not help: report (the owner is told) or task (a task
+# of the current milestone: a run finds the cause and makes the update pass on the milestone branch).
+readonly DEPENDABOT_RED="${DEPENDABOT_RED:-report}"
 # The project's services while the loop runs (a staging the owner can open): STAGING_UP starts them
 # or brings them up to date with STAGING_PORT_<NAME> set to a free port for every name in
 # STAGING_SERVICES; empty means no staging. STAGING_DOWN stops them when the loop exits.
@@ -308,6 +324,49 @@ wait_for_limit() {
 }
 
 #######################################
+# The judge's prompt file. With ANSWER_MODE=provisional the core's prompts/judge-provisional.md (or the
+# project's) is appended to it and the whole kept as log/judge.prompt.md: it tells the judge when a
+# question it passes to the owner may be marked "Judge: proceed as proposed: ...".
+#######################################
+judge_prompt() {
+  local base
+  base="$(prompt_file judge)"
+  if [[ "${ANSWER_MODE}" != "provisional" ]]; then
+    echo "${base}"
+    return
+  fi
+  { cat "${base}"; echo; cat "$(prompt_file judge-provisional)"; } > "${LOG_DIR}/judge.prompt.md"
+  echo "${LOG_DIR}/judge.prompt.md"
+}
+
+#######################################
+# With ANSWER_MODE=provisional: go ahead on the proposal of every open question the judge marked
+# "proceed as proposed" (qa.py provisional records the provisional answer, tells the owner and sets
+# STATUS RUNNING when no question stays open).
+# Returns:
+#   0 the loop can go on (STATUS RUNNING), 1 a question still waits for the owner.
+#######################################
+proceed_on_proposals() {
+  local taken
+  [[ "${ANSWER_MODE}" == "provisional" ]] || return 1
+  taken="$(python3 -I "${HERE}/qa.py" provisional | grep -E '^provisional Q' | sed 's/^provisional //' | paste -sd' ' - || true)"
+  [[ -z "${taken}" ]] || log "went ahead on the proposal of ${taken}; the owner confirms or overrules"
+  [[ "$(progress_field STATUS)" == "RUNNING" ]]
+}
+
+#######################################
+# With ANSWER_MODE=provisional: read the chat once without waiting (qa.py poll). The owner's reply to a
+# provisional answer confirms it or overrules it; an overruling adds a task and sets a done milestone
+# RUNNING again. Never fails the loop.
+#######################################
+poll_answers() {
+  local heard
+  [[ "${ANSWER_MODE}" == "provisional" ]] || return 0
+  heard="$(python3 -I "${HERE}/qa.py" poll 2>> "${RUN_LOG}" | paste -sd';' - || true)"
+  [[ -z "${heard}" ]] || log "owner's replies: ${heard}"
+}
+
+#######################################
 # The judge run: a strong model answers the open questions that the project's documents settle and
 # passes the rest to the owner (a "Judge:" line under the question). Runs once per set of unjudged
 # questions; the answers and the passes are appended to log/judge.log (qa.py judged), which the
@@ -324,7 +383,7 @@ judge_questions() {
     return 3
   fi
   log "judge run on Q${before_unjudged// /, Q}"
-  invoke judge "${JUDGE_MODEL}" "$(prompt_file judge)" "${JUDGE_MAX_TURNS}" || rc=$?
+  invoke judge "${JUDGE_MODEL}" "$(judge_prompt)" "${JUDGE_MAX_TURNS}" || rc=$?
   iteration=$(( iteration + 1 ))
   if (( rc == 75 )); then
     wait_for_limit
@@ -414,6 +473,22 @@ check_settings() {
     judge|off) ;;
     *) echo "DEPENDABOT_TRIAGE must be judge or off, got '${DEPENDABOT_TRIAGE}'" >&2; exit 3 ;;
   esac
+  case "${DEPENDABOT_RED}" in
+    report|task) ;;
+    *) echo "DEPENDABOT_RED must be report or task, got '${DEPENDABOT_RED}'" >&2; exit 3 ;;
+  esac
+  case "${ANSWER_MODE}" in
+    wait|provisional) ;;
+    *) echo "ANSWER_MODE must be wait or provisional, got '${ANSWER_MODE}'" >&2; exit 3 ;;
+  esac
+  case "${MILESTONE_MERGE}" in
+    wait|squash|merge|rebase) ;;
+    *) echo "MILESTONE_MERGE must be wait, squash, merge or rebase, got '${MILESTONE_MERGE}'" >&2; exit 3 ;;
+  esac
+  if [[ "${LOCAL_GATE_BEFORE_PR}" != "0" && "${LOCAL_GATE_BEFORE_PR}" != "1" ]]; then
+    echo "LOCAL_GATE_BEFORE_PR must be 0 or 1, got '${LOCAL_GATE_BEFORE_PR}'" >&2
+    exit 3
+  fi
   local name
   # shellcheck disable=SC2086
   for name in ${STAGING_SERVICES}; do
@@ -466,6 +541,7 @@ main() {
   while (( iteration < MAX_ITERATIONS )); do
     (( dry_run )) || check_dependabot_prs
     (( dry_run )) || follow_base_branch
+    (( dry_run )) || poll_answers
     staging_sync
     stage="$(next_stage)"
     case "${stage}" in
@@ -487,6 +563,10 @@ main() {
           log "every question answered by the judge; resuming"
           continue
         fi
+        if proceed_on_proposals; then
+          log "no question waits for the owner; resuming on the provisional answers"
+          continue
+        fi
         notify "autoloop: BLOCKED on $(progress_field MILESTONE). $(python3 -I "${HERE}/qa.py" list --ids | wc -w) question(s) for you in QUESTIONS.md; they follow. Reply \"Q<n> <answer>\" to each."
         python3 -I "${HERE}/qa.py" send || true
         if wait_for_answers && [[ "$(progress_field STATUS)" == "RUNNING" ]]; then
@@ -505,9 +585,18 @@ main() {
           notify "autoloop: milestone ${done_ms} DONE on branch $(git rev-parse --abbrev-ref HEAD); gh is not installed, so open the pull request, merge it, set the next MILESTONE and STATUS: RUNNING by hand."
           exit 0
         fi
+        if [[ "${LOCAL_GATE_BEFORE_PR}" == "1" ]] && ! gate_before_pr; then
+          log "local gate red on ${done_ms} before its pull request: ${pr_failing}"
+          reopen_for_ci "${pr_failing}"
+          continue
+        fi
         archive_milestone
         pr_url="$(open_pr)" || { notify "autoloop: milestone ${done_ms} DONE but the push or pull request failed; see kickoff.log"; exit 3; }
-        notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks and waits for the merge, then starts the next milestone."
+        if [[ "${MILESTONE_MERGE}" == "wait" ]]; then
+          notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks and waits for the merge, then starts the next milestone."
+        else
+          notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks, merges it when they are green (${MILESTONE_MERGE}) and starts the next milestone."
+        fi
         rc=0
         wait_for_pr || rc=$?
         case "${rc}" in
@@ -520,6 +609,9 @@ main() {
             continue ;;
           3)
             notify "autoloop: CI is green on the pull request for ${done_ms} but carries warning annotations; the milestone is reopened so the planning run considers them. $(tail -1 "${PROGRESS}" | cut -c1-300)"
+            continue ;;
+          4)
+            notify "autoloop: ${done_ms} is reopened while its pull request waited: you overruled a provisional answer. $(tail -1 "${PROGRESS}" | cut -c1-300)"
             continue ;;
         esac
         next_ms="$(next_milestone "${done_ms}")"

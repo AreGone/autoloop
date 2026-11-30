@@ -19,7 +19,7 @@ import time
 import unittest
 
 CORE = Path(__file__).resolve().parents[1]
-CORE_FILES = ("kickoff.sh", "telegram.sh", "qa.py", "ci_task.py", "result.py", "progress.py")
+CORE_FILES = ("kickoff.sh", "telegram.sh", "qa.py", "ci_task.py", "add_task.py", "result.py", "progress.py")
 # The PROGRESS.md of the project this core is checked out in, when there is one.
 REAL_PROGRESS = CORE.parent.parent.parent / "PROGRESS.md"
 
@@ -126,6 +126,18 @@ PY
 git add QUESTIONS.md && git commit -q -m "Judge: passed Q1"
 echo '{"is_error": false, "result": "ok"}'
 """
+# The judge passes Q1 to the owner and lets the loop go ahead on its proposal meanwhile; any later run commits.
+FAKE_JUDGE_PROCEEDS = """#!/usr/bin/env bash
+echo x >> "$FAKE_COUNT"
+if grep -q '^Answer:$' QUESTIONS.md; then
+  sed -i 's/^Answer:$/Judge: proceed as proposed: one config line (2026-11-01)\\nAnswer:/' QUESTIONS.md
+  git add QUESTIONS.md && git commit -q -m "Judge: passed Q1"
+else
+  git commit -q --allow-empty -m "fake work"
+fi
+echo '{"is_error": false, "result": "ok"}'
+"""
+PROVISIONAL_Q = OPEN_Q.replace("Answer:", "Judge: proceed as proposed: cheap to undo (2026-11-01)\nAnswer:")
 FAKE_GH = """#!/usr/bin/env bash
 # Scripted gh: the pull request is open at FAKE_HEAD (default: the local HEAD), its one check
 # failed, run 42 has one failed job and a two-line log. With FAKE_GREEN_AT the check passed on that
@@ -134,7 +146,8 @@ FAKE_GH = """#!/usr/bin/env bash
 # GitHub's billing refusal instead of the warning. Dependabot's open pull requests are the lines of
 # FAKE_PRS (number|sha|mergeable|review|draft|url|title; FAKE_PRS_COUNT of them for the status report);
 # #12 has the checks FAKE_PR_CHECKS (default: one passed) and its merge, recorded in FAKE_MERGED,
-# exits FAKE_MERGE_RC.
+# exits FAKE_MERGE_RC. The merge of the milestone's own pull request is recorded there too, exits
+# FAKE_MS_MERGE_RC, and the pull request reads as merged after it.
 case "$*" in
   *"pr list --app dependabot"*"--jq length"*) echo "${FAKE_PRS_COUNT:-0}" ;;
   *"pr list --app dependabot"*) printf '%s' "${FAKE_PRS:-}" ;;
@@ -143,7 +156,13 @@ case "$*" in
   *"pr diff 12"*) printf -- '-x==1\n+x==2\n' ;;
   *"run view 43 --log-failed"*) printf 'gate\tInstall\tnpm ERR! 503 Service Unavailable\n' ;;
   *"run rerun "*) echo "$*" >> "${FAKE_RERUN:-/dev/null}"; exit "${FAKE_RERUN_RC:-0}" ;;
-  *"pr view"*"state"*) echo OPEN ;;
+  *"pr merge autoloop/"*) echo "$*" >> "${FAKE_MERGED:-/dev/null}"; exit "${FAKE_MS_MERGE_RC:-0}" ;;
+  *"pr view"*"state"*)
+    if grep -q "pr merge autoloop/" "${FAKE_MERGED:-/dev/null}" 2>/dev/null && [ "${FAKE_MS_MERGE_RC:-0}" = 0 ]; then
+      echo MERGED
+    else
+      echo OPEN
+    fi ;;
   *"pr view"*"headRefOid"*) echo "${FAKE_HEAD:-$(git rev-parse HEAD)}" ;;
   *"pr view"*"url"*) echo "https://example.invalid/pr/1" ;;
   *"pr checks"*)
@@ -254,7 +273,7 @@ class WrapperTest(unittest.TestCase):
         for name in CORE_FILES:
             shutil.copy(CORE / name, core / name)
         shutil.copytree(CORE / "lib", core / "lib")
-        for name in ("judge", "dependabot"):
+        for name in ("judge", "judge-provisional", "dependabot"):
             shutil.copy(CORE / "prompts" / f"{name}.md", core / "prompts" / f"{name}.md")
         (self.loop / "prompts").mkdir()
         for name in ("plan", "task", "verify"):
@@ -410,6 +429,7 @@ MERGE_POLL_S=1; CHECK_POLL_S=1; CI_REOPEN_LIMIT=${{CI_REOPEN_LIMIT:-3}}; CI_FIX_
 CI_LOG_WAIT_S=${{CI_LOG_WAIT_S:-3600}}
 LOCAL_GATE="${{LOCAL_GATE:-true}}"; LOCAL_GATE_TIMEOUT_S=60
 GIT_REMOTE=origin; BASE_BRANCH=main; DEPENDABOT_MERGE=${{DEPENDABOT_MERGE:-squash}}
+DEPENDABOT_RED=${{DEPENDABOT_RED:-report}}; MILESTONE_MERGE=${{MILESTONE_MERGE:-wait}}
 DEPENDABOT_TRIAGE=${{DEPENDABOT_TRIAGE:-judge}}; JUDGE_MODEL=opus; JUDGE_MAX_TURNS=40; JUDGE_LOG={log_dir}/judge.log
 STAGING_CHECK=""; STAGING_CHECK_S=900; STAGING_CHECK_PID={log_dir}/staging-check.pid
 log() {{ echo "LOG: $*"; }}
@@ -1253,8 +1273,8 @@ exit "$rc"
         head = git(self.repo, "rev-parse", "HEAD")
         result = self.red(DEPENDABOT_TRIAGE="off")
         self.assertIn(
-            "NOTIFY: autoloop: Dependabot pull request #12 (Bump x from 1 to 2) is RED: check gate failed on aaaaaaa; "
-            "it is left to you. https://example.invalid/pr/12",
+            "NOTIFY: autoloop: Dependabot pull request #12 (Bump x from 1 to 2) is RED: check gate failed on aaaaaaa. "
+            "It is left to you. https://example.invalid/pr/12",
             result.stdout,
         )
         self.assertNotIn("INVOKE", result.stderr)
@@ -1304,9 +1324,9 @@ exit "$rc"
         # Red again on the same head: the owner is told, with no second judge run and no second re-run.
         again = self.red(FAKE_RESULT=FLAKY)
         self.assertIn(
-            "NOTIFY: autoloop: Dependabot pull request #12 (Bump x from 1 to 2) is RED again after its failed jobs ran "
-            "a second time: check gate failed on aaaaaaa. The judge had called the first failure flaky; it is left to "
-            "you. https://example.invalid/pr/12",
+            "NOTIFY: autoloop: Dependabot pull request #12 (Bump x from 1 to 2) is RED: check gate failed on aaaaaaa. "
+            "It is red again after its failed jobs ran a second time; the judge had called the first failure flaky. "
+            "It is left to you. https://example.invalid/pr/12",
             again.stdout,
         )
         self.assertNotIn("INVOKE", again.stderr)
@@ -1326,7 +1346,7 @@ exit "$rc"
         result = self.red(FAKE_RESULT=FLAKY, FAKE_RERUN_RC="1")
         self.assertIn(
             "is RED: check gate failed on aaaaaaa. The judge calls it flaky: npm answered 503 in step Install; The "
-            "failed jobs could not be started again (see kickoff.log); it is left to you.",
+            "failed jobs could not be started again (see kickoff.log). It is left to you.",
             result.stdout,
         )
         self.assertEqual(self.seen(), f"12 {DEPENDABOT_SHA} red\n")
@@ -1365,7 +1385,7 @@ exit "$rc"
                 (self.tmp / "log" / "dependabot-seen").unlink(missing_ok=True)
                 result = self.red(**env)
                 self.assertIn(
-                    "is RED: check gate failed on aaaaaaa; the judge run gave no verdict; it is left to you.",
+                    "is RED: check gate failed on aaaaaaa. The judge run gave no verdict. It is left to you.",
                     result.stdout,
                 )
                 self.assertEqual(self.reruns(), [])
@@ -1644,6 +1664,313 @@ exit "$rc"
             ["bash", "-c", script], env={**os.environ, "ANSWER_WAIT_S": "0"}, capture_output=True, text=True
         )
         self.assertEqual(result.stdout.splitlines(), ["wait 0", "rc 3"], result.stderr)
+
+    # Provisional answers
+
+    def test_provisional_mode_goes_ahead_on_the_proposal_the_judge_allows(self):
+        self.block_with_question()
+        result = self.run_loop(FAKE_JUDGE_PROCEEDS, MAX_ITERATIONS="2", ANSWER_MODE="provisional")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 2)  # the judge, then the task run: nobody was waited for
+        self.assertIn("went ahead on the proposal of Q1", result.stdout)
+        self.assertRegex(
+            self.read("QUESTIONS.md"), r"Answer: Proceed as proposed: 8080\. \(provisional, \d{4}-\d\d-\d\d\)\n"
+        )
+        self.assertIn(f"| {Q1_TITLE} | Proceed as proposed: 8080. (provisional) |\n", self.read("DECISIONS.md"))
+        self.assertEqual(self.qa("list", "--ids").stdout.strip(), "")
+        self.assertEqual(self.qa("list", "--ids", "--provisional").stdout.strip(), "1")
+        # The judge was told when it may let the loop go ahead.
+        self.assertIn("proceed as proposed", (self.loop / "log" / "judge.prompt.md").read_text())
+
+    def test_wait_mode_does_not_go_ahead_on_a_proposal(self):
+        self.block_with_question()
+        result = self.run_loop(FAKE_JUDGE_PROCEEDS)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.calls(), 1)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: BLOCKED"))
+        self.assertFalse((self.loop / "log" / "judge.prompt.md").exists())
+
+    def test_provisional_mode_still_waits_for_a_question_the_judge_holds(self):
+        self.block_with_question()
+        result = self.run_loop(FAKE_JUDGE_PASSES, ANSWER_MODE="provisional")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: BLOCKED"))
+        self.assertEqual(self.qa("list", "--ids").stdout.strip(), "1")
+
+    def test_proposal_is_not_taken_without_a_proposed_line(self):
+        self.block_with_question(PROVISIONAL_Q.replace("Proposed: 8080.\n", ""))
+        self.assertEqual(self.qa("provisional").stdout, "")
+        self.assertEqual(self.qa("list", "--ids").stdout.strip(), "1")
+
+    def provisional_answer(self) -> None:
+        """Q1 blocked the loop and was answered provisionally with its proposal."""
+        self.block_with_question(PROVISIONAL_Q)
+        told = self.qa("provisional").stdout
+        self.assertIn("provisional Q1", told)
+        self.assertIn("autoloop went ahead on its own proposal for question 1 and did not wait.", told)
+        self.assertIn('Tap "OK as proceeded" or reply "Q1 ok" to confirm.', told)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+
+    def test_owner_confirms_a_provisional_answer(self):
+        self.provisional_answer()
+        answered = git(self.repo, "rev-parse", "HEAD").strip()
+        replies = self.tmp / "replies.txt"
+        for word in ("Q1 ok", "Q1 accept", "Q1: Yes."):
+            with self.subTest(word=word):
+                git(self.repo, "reset", "-q", "--hard", answered)
+                replies.write_text(word + "\n")
+                self.assertEqual(self.qa("poll", "--from-file", str(replies)).stdout.strip(), "confirmed Q1")
+                self.assertRegex(
+                    self.read("QUESTIONS.md"), r"Answer: Proceed as proposed: 8080\. \(confirmed, file, [\d-]+\)\n"
+                )
+                self.assertIn(f"| {Q1_TITLE} | Proceed as proposed: 8080. |\n", self.read("DECISIONS.md"))
+                self.assertNotIn("(provisional)", self.read("DECISIONS.md"))
+                self.assertEqual(self.qa("list", "--ids", "--provisional").stdout.strip(), "")
+                self.assertNotIn("T1.2", self.read("PROGRESS.md"))
+                self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_owner_overrules_a_provisional_answer_and_a_task_follows(self):
+        self.provisional_answer()
+        since = git(self.repo, "rev-parse", "--short", "HEAD").strip()
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "work built on the proposal")
+        replies = self.tmp / "replies.txt"
+        replies.write_text("Q1 no, 9090 as the gateway already uses 8080\n")
+        self.assertEqual(self.qa("poll", "--from-file", str(replies)).stdout.strip(), "overruled T1.2 Q1")
+        questions, decisions, progress = self.read("QUESTIONS.md"), self.read("DECISIONS.md"), self.read("PROGRESS.md")
+        self.assertRegex(
+            questions,
+            r"Answer: no, 9090 as the gateway already uses 8080 \(file, [\d-]+; overrules the provisional answer\)\n",
+        )
+        self.assertIn(f"| {Q1_TITLE} | no, 9090 as the gateway already uses 8080 |\n", decisions)
+        self.assertEqual(decisions.count(Q1_TITLE), 1)
+        # The task runs before the open one, on the planning model, and names the commits to read.
+        self.assertLess(
+            progress.index("- [ ] T1.2 Follow the owner's answer to Q1"), progress.index("- [ ] T1.1 First")
+        )
+        self.assertIn(f"`git log {since}..HEAD`", progress)
+        self.assertIn("  - model: opus\n", progress)
+        self.assertIn("wrapper: the owner overruled the provisional answer to Q1; T1.2 follows", progress)
+        self.assertEqual(self.stage(progress), "task")
+        self.assertEqual(self.qa("list", "--ids", "--provisional").stdout.strip(), "")
+        git(self.repo, "checkout", "-q", "PROGRESS.md")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        # A second reply finds nothing open.
+        self.assertEqual(self.qa("poll", "--from-file", str(replies)).stdout.strip(), "")
+
+    def test_overruling_reopens_a_milestone_that_was_done(self):
+        self.provisional_answer()
+        self.write_progress(DONE_HEADER + TASK.replace("[ ]", "[x]").replace("verified:", "verified: ok") + LOG)
+        git(self.repo, "commit", "-q", "-am", "done")
+        replies = self.tmp / "replies.txt"
+        replies.write_text("Q1 9090\n")
+        self.qa("poll", "--from-file", str(replies))
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+        self.assertIn("- [ ] T1.2 Follow the owner's answer to Q1", self.read("PROGRESS.md"))
+
+    def test_unconfirmed_provisional_answer_is_carried_into_the_next_milestone(self):
+        answered = OPEN_Q.replace("Answer:", "Answer: 8080 (telegram, 2026-11-01)")
+        second = PROVISIONAL_Q.replace("Q1 (", "Q2 (")
+        self.block_with_question(answered + "\n" + second)
+        self.qa("provisional")
+        result = self.call("write_fresh_questions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        questions = self.read("QUESTIONS.md")
+        self.assertNotIn("## Q1 (", questions.split("```")[-1])
+        self.assertIn("(no open questions)\n\n## Q2 (2026-11-01, task T1.1)", questions)
+        self.assertEqual(self.qa("list", "--ids", "--provisional").stdout.strip(), "2")
+        self.assertEqual(self.call("next_question_id").stdout.strip(), "3")
+
+    def test_question_with_a_proposal_is_sent_with_its_button_text(self):
+        self.block_with_question()
+        sent = self.qa("send").stdout
+        self.assertIn('reply with "Q1 <your answer>", or tap "Accept proposed"', sent)
+        self.block_with_question(OPEN_Q.replace("Proposed: 8080.\n", ""))
+        self.assertNotIn("Accept proposed", self.qa("send").stdout)
+
+    def test_accept_answers_an_open_question_with_the_proposal(self):
+        self.block_with_question()
+        replies = self.tmp / "replies.txt"
+        replies.write_text("Q1 accept\n")
+        self.assertEqual(self.qa("poll", "--from-file", str(replies)).stdout.strip(), "recorded Q1")
+        self.assertIn("Answer: the proposed way is accepted (file, ", self.read("QUESTIONS.md"))
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+
+    def test_tapped_button_and_typed_reply_are_read_from_the_chat(self):
+        """getUpdates is scripted: a button tap, a typed reply, and a tap from another chat, which is ignored."""
+        script = (
+            "import importlib.util, json, sys\n"
+            f"spec = importlib.util.spec_from_file_location('qa', '{self.loop}/core/qa.py')\n"
+            "qa = importlib.util.module_from_spec(spec); spec.loader.exec_module(qa)\n"
+            "calls = []\n"
+            "def fake(env, method, **fields):\n"
+            "    calls.append((method, fields))\n"
+            "    if method != 'getUpdates':\n"
+            "        return {}\n"
+            "    return [\n"
+            "        {'update_id': 7, 'callback_query': {'id': 'c1', 'data': 'Q1 accept',\n"
+            "                                           'message': {'chat': {'id': 5}}}},\n"
+            "        {'update_id': 8, 'message': {'chat': {'id': 5}, 'text': 'Q2 use 9090'}},\n"
+            "        {'update_id': 9, 'callback_query': {'id': 'c2', 'data': 'Q3 accept',\n"
+            "                                           'message': {'chat': {'id': 6}}}},\n"
+            "    ]\n"
+            "qa.telegram = fake\n"
+            "found = qa.poll_once({'TELEGRAM_BOT_TOKEN': 't', 'TELEGRAM_CHAT_ID': '5'}, timeout='0')\n"
+            "acked = [c for c in calls if c[0] == 'answerCallbackQuery']\n"
+            "print(json.dumps([found, acked, qa.OFFSET_FILE.read_text()]))\n"
+        )
+        result = subprocess.run(
+            ["python3", "-I", "-c", script], cwd=self.repo, capture_output=True, text=True, timeout=60, check=True
+        )
+        found, acknowledged, offset = json.loads(result.stdout)
+        self.assertEqual(found, [["1", "accept"], ["2", "use 9090"]])
+        self.assertEqual(acknowledged, [["answerCallbackQuery", {"callback_query_id": "c1"}]])
+        self.assertEqual(offset, "10")
+
+    def test_overruling_while_the_pull_request_waits_ends_the_wait(self):
+        self.provisional_answer()
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "done")
+        # The wrapper's poll_answers, with the reply read from a file in place of the chat.
+        replies = self.tmp / "replies.txt"
+        replies.write_text("Q1 9090\n")
+        script = f'poll_answers() {{ python3 -I "$HERE/qa.py" poll --from-file {replies} >/dev/null; }}; wait_for_pr'
+        result = self.call(script, MILESTONE_MERGE="squash", FAKE_GREEN_AT=git(self.repo, "rev-parse", "HEAD").strip())
+        self.assertEqual(result.returncode, 4, result.stderr + result.stdout)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+        self.assertFalse(self.merged.exists())
+
+    def test_status_report_names_the_provisional_answers(self):
+        self.provisional_answer()
+        self.assertIn("provisional answers awaiting your ok or your answer: Q1\n", self.telegram("status-text").stdout)
+
+    def test_unknown_speed_setting_is_a_setup_error(self):
+        for name, value in (
+            ("ANSWER_MODE", "guess"),
+            ("MILESTONE_MERGE", "auto"),
+            ("LOCAL_GATE_BEFORE_PR", "yes"),
+            ("DEPENDABOT_RED", "fix"),
+        ):
+            with self.subTest(name=name):
+                result = self.run_loop(None, "--print-stage", **{name: value})
+                self.assertEqual(result.returncode, 3)
+                self.assertIn(f"{name} must be", result.stderr)
+
+    # Merging the milestone's pull request
+
+    def test_green_pull_request_is_merged_when_the_loop_merges(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        green = git(self.repo, "rev-parse", "HEAD").strip()
+        result = self.call("wait_for_pr", FAKE_GREEN_AT=green, MILESTONE_MERGE="squash")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.merged.read_text(), f"pr merge autoloop/M1 --squash --match-head-commit {green}\n")
+        self.assertIn("the pull request for M1 is green and merged (squash)", result.stdout)
+        self.assertNotIn("waiting for the merge.", result.stdout.replace("LOG:", ""))
+
+    def test_green_pull_request_waits_for_a_person_by_default(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        green = git(self.repo, "rev-parse", "HEAD").strip()
+        result = self.call("wait_for_pr", timeout=3, FAKE_GREEN_AT=green)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertFalse(self.merged.exists())
+        self.assertIn("NOTIFY: autoloop: CI is green on the pull request for M1; waiting for the merge.", result.stdout)
+
+    def test_merge_github_refuses_is_told_once_and_waited_for(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        green = git(self.repo, "rev-parse", "HEAD").strip()
+        result = self.call("wait_for_pr", timeout=4, FAKE_GREEN_AT=green, MILESTONE_MERGE="merge", FAKE_MS_MERGE_RC="1")
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertEqual(result.stdout.count("the loop could not merge it"), 1, result.stdout)
+        self.assertEqual(len(self.merged.read_text().splitlines()), 1)
+
+    def test_red_pull_request_is_never_merged(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        result = self.call("wait_for_pr", MILESTONE_MERGE="squash")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(self.merged.exists())
+
+    def test_local_gate_green_after_a_billing_refusal_is_merged(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        result = self.call("wait_for_pr", FAKE_BILLING="1", LOCAL_GATE="true", MILESTONE_MERGE="rebase")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("pr merge autoloop/M1 --rebase", self.merged.read_text())
+
+    # The local gate before the pull request
+
+    def test_local_gate_before_the_pull_request_runs_once_per_code_state(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "done")
+        marker = self.tmp / "gate-ran"
+        result = self.call("gate_before_pr", LOCAL_GATE=f"echo x >> {marker}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("local gate green", result.stdout)
+        # The archive commit the loop adds before the pull request does not run it again.
+        self.assertEqual(self.call("archive_milestone", ARCHIVE_ROOT=str(self.loop / "archive")).returncode, 0)
+        self.assertEqual(self.call("gate_before_pr", LOCAL_GATE=f"echo x >> {marker}").returncode, 0)
+        self.assertEqual(marker.read_text(), "x\n")
+        # A change of the code does.
+        (self.repo / "a.py").write_text("x = 1\n")
+        git(self.repo, "add", "a.py")
+        git(self.repo, "commit", "-q", "-m", "code")
+        self.assertEqual(self.call("gate_before_pr", LOCAL_GATE=f"echo x >> {marker}").returncode, 0)
+        self.assertEqual(marker.read_text(), "x\nx\n")
+
+    def test_red_local_gate_reopens_the_milestone_before_any_pull_request(self):
+        self.write_progress(DONE_HEADER + TASK.replace("[ ]", "[x]").replace("verified:", "verified: ok") + LOG)
+        git(self.repo, "commit", "-q", "-am", "done")
+        self.add_remote()
+        result = self.run_loop(
+            FAKE_OK,
+            "--once",
+            LOCAL_GATE_BEFORE_PR="1",
+            LOCAL_GATE="echo 'make: *** [Makefile:4: test-fast] Error 2'; exit 2",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        progress = self.read("PROGRESS.md")
+        self.assertTrue(progress.startswith("STATUS: RUNNING"))
+        self.assertIn("Make CI green on the pull request: check local-gate failed", progress)
+        self.assertIn("  - acceptance: `tools/lint/lint.sh && make test-fast`\n", progress)
+        self.assertFalse((self.loop / "archive" / "M1").exists())
+        self.assertEqual(
+            git(self.repo, "ls-remote", "origin", "autoloop/M1"),
+            git(self.repo, "ls-remote", "origin", "main").replace("main", "autoloop/M1"),
+        )
+
+    # A red Dependabot pull request as a task
+
+    def test_red_dependabot_pull_request_becomes_a_task_of_the_milestone(self):
+        result = self.red(FAKE_RESULT=BREAK, DEPENDABOT_RED="task")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        progress = self.read("PROGRESS.md")
+        self.assertLess(
+            progress.index("- [ ] T1.2 Take Dependabot pull request #12 (Bump x from 1 to 2), red on aaaaaaa"),
+            progress.index("- [ ] T1.1 First"),
+        )
+        self.assertIn(
+            "The judge: the update breaks the build: tests/test_x.py fails on the removed x.old() call.", progress
+        )
+        self.assertIn(f"{self.tmp}/log/dependabot-12-aaaaaaa.log", progress)
+        self.assertIn("  - acceptance: `tools/lint/lint.sh`\n", progress)
+        self.assertIn("T1.2 of M1 finds the cause and makes the update pass on the milestone branch.", result.stdout)
+        self.assertNotIn("left to you", result.stdout)
+        self.assertEqual(
+            git(self.repo, "log", "-1", "--format=%s"),
+            "Add T1.2: Dependabot #12 is red, the loop makes the update pass\n",
+        )
+        self.assertEqual(self.stage(progress), "task")
+        # A new head of the same pull request adds no second task while the first is not done.
+        other = "b" * 40
+        again = self.red(
+            FAKE_RESULT=BREAK, DEPENDABOT_RED="task", FAKE_PRS=DEPENDABOT_PR.replace(DEPENDABOT_SHA, other)
+        )
+        self.assertNotIn("T1.3", self.read("PROGRESS.md"))
+        self.assertNotIn("NOTIFY", again.stdout)
+
+    def test_red_dependabot_pull_request_waits_for_the_next_milestone_while_this_one_is_done(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        result = self.red(FAKE_RESULT=BREAK, DEPENDABOT_RED="task")
+        self.assertNotIn("Take Dependabot", self.read("PROGRESS.md"))
+        self.assertNotIn("NOTIFY", result.stdout)
+        self.assertFalse((self.tmp / "log" / "dependabot-seen").exists())
 
     # Staging
 
