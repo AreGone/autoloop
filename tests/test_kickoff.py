@@ -227,10 +227,15 @@ STAGING_DETACH = (
 )
 # A STAGING_UP that detaches its server at once and returns two seconds later (a compose build while
 # the old containers answer), and a STAGING_CHECK that takes two seconds and records the port it saw.
-# A STAGING_DOWN for it: stops the server and waits until it is gone.
+# A STAGING_DOWN for it: stops the server and waits until it is gone. Gone includes a zombie: the server
+# is an orphan, and where the first process of the container reaps nothing (a GitHub Actions container job
+# runs under `tail -f /dev/null`) it stays in the process table for good, with kill -0 still answering.
+# The pid file is emptied, so that the next STAGING_DETACH does not take that zombie for its server.
 STAGING_KILL = (
     'echo down >> "$FAKE_STAGING"; pid="$(cat "$FAKE_SERVER_PID" 2>/dev/null || true)"; '
-    'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done; fi'
+    'if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; '
+    'while kill -0 "$pid" 2>/dev/null && ! grep -q "^State:[[:space:]]*Z" "/proc/$pid/status" 2>/dev/null; '
+    'do sleep 0.1; done; : > "$FAKE_SERVER_PID"; fi'
 )
 STAGING_DETACH_SLOW = STAGING_DETACH + '; sleep 2; echo built >> "$FAKE_STAGING"'
 STAGING_CHECK_SLOW = 'sleep 2; echo "check $STAGING_PORT_WEB" >> "$FAKE_STAGING"'
@@ -2065,7 +2070,9 @@ exit "$rc"
         result = self.run_loop(FAKE_COMMIT, "--once", **settings)
         self.assertEqual(result.returncode, 0, result.stderr)
         port = self.ports()["web"]
-        self.addCleanup(lambda: subprocess.run(["bash", "-c", STAGING_KILL], env={**os.environ, **env}, check=False))
+        self.addCleanup(
+            lambda: subprocess.run(["bash", "-c", STAGING_KILL], env={**os.environ, **env}, check=False, timeout=30)
+        )
         self.assertEqual(self.staging_lines(), ["down", "up"])
         self.assertIn("staging left up at ", result.stdout)
         self.assertNotIn("staging stopped with the loop", result.stdout)
