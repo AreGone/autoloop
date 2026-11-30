@@ -180,13 +180,19 @@ write_fresh_progress() {
 }
 
 #######################################
-# Write a fresh QUESTIONS.md: the header and format, no questions.
+# Write a fresh QUESTIONS.md: the header and format, and no question but the provisional answers the
+# owner has neither confirmed nor overruled (qa.py carry), which stay so that the reply still finds them.
 #######################################
 write_fresh_questions() {
+  local carried
+  carried="$(python3 -I "${HERE}/qa.py" carry 2>/dev/null || true)"
   # Everything before the first question heading outside a code fence is the file's header and format
   # (the format example inside the fence stays); the header ends with "(no open questions)".
   awk '/^```/ {fence = !fence} !fence && /^## Q/ {exit} {print}' "${QUESTIONS}" > "${QUESTIONS}.tmp"
   grep -q '^(no open questions)' "${QUESTIONS}.tmp" || echo "(no open questions)" >> "${QUESTIONS}.tmp"
+  if [[ -n "${carried}" ]]; then
+    printf '\n%s\n' "${carried}" >> "${QUESTIONS}.tmp"
+  fi
   mv "${QUESTIONS}.tmp" "${QUESTIONS}"
 }
 

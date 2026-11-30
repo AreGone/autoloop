@@ -5,7 +5,10 @@ on: [push, pull_request]
 jobs:
   test:
     runs-on: ubuntu-latest
-    container: python:3.12
+    # --init: a first process that reaps orphans, as a host has; without it a stopped server stays a zombie.
+    container:
+      image: python:3.12
+      options: --init
     steps:
       - uses: actions/checkout@v4
       - run: apt-get update -qq && apt-get install -y -qq shellcheck && pip install -q ruff
