@@ -155,8 +155,21 @@ case "$*" in
     else
       echo "fail gate https://example.invalid/actions/runs/42/job/7"
     fi ;;
-  *"run view 42 --log-failed"*) printf 'gate\\tTest\\t##[error]Process completed with exit code 1.\\n' ;;
+  *"run view 42 --json status"*)
+    # With FAKE_RUN_POLLS the run is still going for that many status calls (counted in FAKE_RUN_SEEN).
+    echo x >> "${FAKE_RUN_SEEN:-/dev/null}"
+    if [ "${FAKE_RUN_POLLS:-0}" -gt 0 ] && [ "$(wc -l < "$FAKE_RUN_SEEN")" -le "$FAKE_RUN_POLLS" ]; then
+      echo in_progress
+    else
+      echo completed
+    fi ;;
+  *"run view 42 --log-failed"*)
+    if [ -s "${FAKE_RUN_SEEN:-/dev/null}" ] && [ "$(wc -l < "$FAKE_RUN_SEEN")" -le "${FAKE_RUN_POLLS:-0}" ]; then
+      echo "run 42 is still in progress; logs will be available when it is complete"; exit 1
+    fi
+    printf 'gate\\tTest\\t##[error]Process completed with exit code 1.\\n' ;;
   *"run view 42 --json jobs"*) echo gate ;;
+  *"actions/jobs/7/logs"*) echo "2026-11-30T02:50:00.0000000Z ##[error]the job's own log" ;;
   *"actions/runs/42/jobs"*) echo 7 ;;
   *"check-runs/7/annotations"*)
     if [ -n "${FAKE_BILLING:-}" ]; then
@@ -394,6 +407,7 @@ HERE={self.loop}/core; AUTOLOOP_REL=tools/autoloop; REPO_ROOT={self.repo}
 LOG_DIR={log_dir}; RUN_LOG={log_dir}/kickoff.log
 PROGRESS={self.repo}/PROGRESS.md; QUESTIONS={self.repo}/QUESTIONS.md
 MERGE_POLL_S=1; CHECK_POLL_S=1; CI_REOPEN_LIMIT=${{CI_REOPEN_LIMIT:-3}}; CI_FIX_ACCEPTANCE=tools/lint/lint.sh
+CI_LOG_WAIT_S=${{CI_LOG_WAIT_S:-3600}}
 LOCAL_GATE="${{LOCAL_GATE:-true}}"; LOCAL_GATE_TIMEOUT_S=60
 GIT_REMOTE=origin; BASE_BRANCH=main; DEPENDABOT_MERGE=${{DEPENDABOT_MERGE:-squash}}
 DEPENDABOT_TRIAGE=${{DEPENDABOT_TRIAGE:-judge}}; JUDGE_MODEL=opus; JUDGE_MAX_TURNS=40; JUDGE_LOG={log_dir}/judge.log
@@ -1056,6 +1070,42 @@ exit "$rc"
             git(self.repo, "log", "-1", "--format=%s"), "Reopen M1: CI red on the pull request, T1.2 makes it green\n"
         )
         self.assertEqual(git(self.repo, "status", "--porcelain", "PROGRESS.md"), "")
+
+    def test_log_of_a_red_check_is_saved_when_its_run_has_ended(self):
+        # One job is red while the others of the run still go: gh has no log until the run ends.
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "done")
+        sha = git(self.repo, "rev-parse", "--short", "HEAD").strip()
+        seen = self.tmp / "run-seen"
+        result = self.call(
+            "reopen_for_ci",
+            "fail gate https://example.invalid/actions/runs/42/job/7",
+            FAKE_RUN_POLLS="2",
+            FAKE_RUN_SEEN=str(seen),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(seen.read_text(), "x\nx\nx\n")
+        saved = (self.tmp / "log" / f"ci-M1-{sha}.log").read_text()
+        self.assertIn("Process completed with exit code 1", saved)
+        self.assertNotIn("still in progress", saved)
+        self.assertIn("First error lines: Process completed with exit code 1", self.read("PROGRESS.md"))
+
+    def test_log_of_a_red_check_is_the_jobs_own_when_the_run_outlasts_the_wait(self):
+        self.write_progress(DONE_HEADER + TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "done")
+        sha = git(self.repo, "rev-parse", "--short", "HEAD").strip()
+        result = self.call(
+            "reopen_for_ci",
+            "fail gate https://example.invalid/actions/runs/42/job/7",
+            FAKE_RUN_POLLS="99",
+            FAKE_RUN_SEEN=str(self.tmp / "run-seen"),
+            CI_LOG_WAIT_S="2",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        saved = (self.tmp / "log" / f"ci-M1-{sha}.log").read_text()
+        self.assertIn("##[error]the job's own log", saved)
+        self.assertNotIn("still in progress", saved)
+        self.assertIn("First error lines: the job's own log", self.read("PROGRESS.md"))
 
     def ci_task(self, log: str) -> str:
         """Runs ci_task.py on a saved log in the repository and returns the new task's acceptance line."""

@@ -72,6 +72,8 @@ readonly ANSWER_WAIT_S="${ANSWER_WAIT_S:-604800}"
 readonly MERGE_POLL_S="${MERGE_POLL_S:-600}"
 readonly CHECK_POLL_S="${CHECK_POLL_S:-120}"
 readonly CI_REOPEN_LIMIT="${CI_REOPEN_LIMIT:-3}"
+# How long a red check's run is waited for before its log is saved: gh has a run's log only when all its jobs ended.
+readonly CI_LOG_WAIT_S="${CI_LOG_WAIT_S:-3600}"
 readonly CI_FIX_ACCEPTANCE="${CI_FIX_ACCEPTANCE:-tools/lint/lint.sh}"
 # Run in place of CI when GitHub refuses to start the jobs for billing (bash -c, from the repository root).
 readonly LOCAL_GATE="${LOCAL_GATE:-${CI_FIX_ACCEPTANCE}}"

@@ -32,7 +32,9 @@ kickoff.sh loop
   │                             for the merge, tags it milestone/<id>, then starts the next milestone of
   │                             MILESTONES.md on autoloop/<next> from the merged base branch with fresh
   │                             PROGRESS.md and QUESTIONS.md; exit 0 after the last one
-  │   red check on the PR     -> the failed job log is saved under log/ci-<milestone>-<sha>.log, a task
+  │   red check on the PR     -> the failed job log is saved under log/ci-<milestone>-<sha>.log once the
+  │                             run has ended (waited for up to CI_LOG_WAIT_S; after that the failed
+  │                             job's own log is saved, which GitHub has before the run ends), a task
   │                             "Make CI green" (ci_task.py) is added with the first error lines and
   │                             an acceptance that re-runs the failed make targets, STATUS
   │                             RUNNING, Telegram; task and verify runs handle it, the planning run

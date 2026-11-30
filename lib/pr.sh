@@ -288,16 +288,52 @@ wait_for_pr() {
 }
 
 #######################################
+# The log of a failed job. A check is red as soon as its job is, but gh hands out a run's log only
+# once every job of the run has ended ("run <id> is still in progress; logs will be available when
+# it is complete"). So the run is waited for, polled every CHECK_POLL_S for up to CI_LOG_WAIT_S;
+# when it still runs after that, or gh gives no log, the job's own log is read from the API, which
+# has it from the moment that job ended.
+# Arguments:
+#   The run id, the job id (may be empty: then only the run's log is tried).
+# Outputs:
+#   The log on stdout; one line saying that none could be read when both ways fail.
+#######################################
+failed_job_log() {
+  local run_id="$1" job_id="${2:-}" waited=0 status="" text=""
+  while :; do
+    status="$(gh run view "${run_id}" --json status --jq .status 2>/dev/null || true)"
+    if [[ "${status}" == "completed" ]] || (( waited >= CI_LOG_WAIT_S )); then
+      break
+    fi
+    if (( waited == 0 )); then
+      log "run ${run_id} is still going; waiting up to ${CI_LOG_WAIT_S} s for it to end before its log is saved" >&2
+    fi
+    sleep "${CHECK_POLL_S}"
+    waited=$(( waited + CHECK_POLL_S ))
+  done
+  if [[ "${status}" == "completed" ]]; then
+    text="$(gh run view "${run_id}" --log-failed 2>&1 || true)"
+  fi
+  if [[ -z "${text}" || "${text}" == *"is still in progress"* ]] && [[ -n "${job_id}" ]]; then
+    text="$(gh api "repos/{owner}/{repo}/actions/jobs/${job_id}/logs" 2>/dev/null || true)"
+  fi
+  if [[ -z "${text}" || "${text}" == *"is still in progress"* ]]; then
+    text="(no log could be read for run ${run_id}${job_id:+, job ${job_id}}; read it from the link above)"
+  fi
+  printf '%s\n' "${text}"
+}
+
+#######################################
 # A check failed on the milestone's pull request, so the milestone is not done: save the failed
-# job logs under log/, add a task that makes CI green (the implementer and the verifier handle it
-# like any task; the next planning run re-runs the acceptance), set STATUS RUNNING, commit
-# PROGRESS.md and notify. After CI_REOPEN_LIMIT such tasks in one milestone the loop blocks with
+# job logs under log/ (failed_job_log: once the run has ended, or the job's own log), add a task
+# that makes CI green (the implementer and the verifier handle it like any task; the next planning
+# run re-runs the acceptance), set STATUS RUNNING, commit PROGRESS.md and notify. After CI_REOPEN_LIMIT such tasks in one milestone the loop blocks with
 # a question instead.
 # Arguments:
 #   The failing check lines from wait_for_pr.
 #######################################
 reopen_for_ci() {
-  local failing="$1" milestone branch sha pr_url logfile run_id count task_id names
+  local failing="$1" milestone branch sha pr_url logfile run_id job_id count task_id names
   milestone="$(progress_field MILESTONE)"
   branch="$(git rev-parse --abbrev-ref HEAD)"
   sha="$(git rev-parse --short HEAD)"
@@ -311,7 +347,8 @@ reopen_for_ci() {
       # The local gate's own log (CI refused for billing).
       cat "${link}" >> "${logfile}"
     elif [[ -n "${run_id}" ]]; then
-      { echo "# ${link}"; gh run view "${run_id}" --log-failed 2>&1 || true; } >> "${logfile}"
+      job_id="$(grep -oE 'job/[0-9]+' <<< "${link}" | head -1 | cut -d/ -f2 || true)"
+      { echo "# ${link}"; failed_job_log "${run_id}" "${job_id}"; } >> "${logfile}"
     fi
   done <<< "${failing}"
 
