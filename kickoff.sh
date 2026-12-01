@@ -120,8 +120,8 @@ readonly PERMISSION_MODE="${PERMISSION_MODE:-acceptEdits}"
 # means none. Each is installed once under AGENT_TOOLS_DIR at the version pinned here.
 readonly AGENT_TOOLS="${AGENT_TOOLS:-}"
 readonly AGENT_TOOLS_DIR="${AGENT_TOOLS_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/autoloop/agent-tools}"
-readonly WEB_GUIDANCE_VERSION="${WEB_GUIDANCE_VERSION:-1.0.3}"
-readonly GRAPHIFY_VERSION="${GRAPHIFY_VERSION:-0.9.124}"
+readonly WEB_GUIDANCE_VERSION="${WEB_GUIDANCE_VERSION:-1.0.1}"
+readonly GRAPHIFY_VERSION="${GRAPHIFY_VERSION:-0.9.111}"
 readonly AGENT_GRAPH_TIMEOUT_S="${AGENT_GRAPH_TIMEOUT_S:-600}"
 readonly CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 

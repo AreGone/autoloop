@@ -122,7 +122,7 @@ agent_tools_setup() {
     dir="${AGENT_TOOLS_DIR}/graphify-${GRAPHIFY_VERSION}"
     if agent_tool_install "${dir}" install_graphify; then
       # Every command the shim passes reads the graph; it is named unless the call names one.
-      agent_tool_shim graphify "query explain path affected god-nodes cycles" \
+      agent_tool_shim graphify "query explain path affected god-nodes" \
         "case \" \$* \" in *\" --graph \"*) exec '${dir}/venv/bin/graphify' \"\$@\" ;; esac
 exec '${dir}/venv/bin/graphify' \"\$@\" --graph '${AGENT_GRAPH_DIR}/graphify-out/graph.json'"
       AGENT_TOOLS_READY+=" graphify"
@@ -186,7 +186,7 @@ project's documents differ, the documents hold. Call the command as written here
     text+="A graph of this repository's code (files, classes, functions, imports, calls; built from the working tree \
 as this run started) answers where something is and what depends on it, often in fewer steps than searching: \
 \`graphify query \"<question>\"\`, \`graphify explain \"<name>\"\`, \`graphify path \"<A>\" \"<B>\"\`, \`graphify \
-affected \"<name>\"\` (what a change to it reaches), \`graphify god-nodes\`, \`graphify cycles\`. It names files and \
+affected \"<name>\"\` (what a change to it reaches), \`graphify god-nodes\`. It names files and \
 lines: read them before you rely on an answer. It does not see what this run edits, and the project's Markdown \
 documents are not in it.
 

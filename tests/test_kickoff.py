@@ -734,11 +734,11 @@ exit "$rc"
     def install_fake_agent_tools(self, extract_rc: int = 0) -> Path:
         """Puts both agent tools under a tools directory as a finished install would, and a fake node on the PATH."""
         tools = self.tmp / "agent-tools"
-        guides = tools / "modern-web-guidance-1.0.3"
+        guides = tools / "modern-web-guidance-1.0.1"
         (guides / "package" / "skills" / "modern-web-guidance").mkdir(parents=True)
         (guides / "package" / "skills" / "modern-web-guidance" / "modern-web.mjs").write_text("// fake\n")
         (guides / ".installed").touch()
-        venv_bin = tools / "graphify-0.9.124" / "venv" / "bin"
+        venv_bin = tools / "graphify-0.9.111" / "venv" / "bin"
         venv_bin.mkdir(parents=True)
         (venv_bin / "graphify").write_text(
             "#!/usr/bin/env bash\n"
@@ -749,7 +749,7 @@ exit "$rc"
             'echo "graphify $*"\n'
         )
         (venv_bin / "graphify").chmod(0o755)
-        (tools / "graphify-0.9.124" / ".installed").touch()
+        (tools / "graphify-0.9.111" / ".installed").touch()
         (self.bin / "node").write_text('#!/usr/bin/env bash\necho "node telemetry-off=$DISABLE_TELEMETRY $*"\n')
         (self.bin / "node").chmod(0o755)
         return tools
@@ -830,8 +830,8 @@ exit "$rc"
         fake = self.fake_recording_args()
         result = self.run_loop(fake, "--once", AGENT_TOOLS="web-guidance", AGENT_TOOLS_DIR=str(tools))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.tmp / "npm-args").read_text().strip(), "pack --silent modern-web-guidance@1.0.3")
-        installed = tools / "modern-web-guidance-1.0.3"
+        self.assertEqual((self.tmp / "npm-args").read_text().strip(), "pack --silent modern-web-guidance@1.0.1")
+        installed = tools / "modern-web-guidance-1.0.1"
         self.assertTrue((installed / ".installed").exists())
         self.assertTrue((installed / "package" / "skills" / "modern-web-guidance" / "modern-web.mjs").exists())
         self.assertFalse((installed / "guides.tgz").exists())
@@ -855,8 +855,8 @@ exit "$rc"
         self.assertEqual(self.calls(), 1)
         self.assertNotIn("--allowedTools", (self.tmp / "args").read_text())
         self.assertIn("could not install: web-guidance graphify", result.stdout)
-        self.assertFalse((tools / "modern-web-guidance-1.0.3" / ".installed").exists())
-        self.assertFalse((tools / "graphify-0.9.124" / ".installed").exists())
+        self.assertFalse((tools / "modern-web-guidance-1.0.1" / ".installed").exists())
+        self.assertFalse((tools / "graphify-0.9.111" / ".installed").exists())
 
     def test_a_commit_resets_the_counter(self):
         result = self.run_loop(FAKE_COMMIT_SECOND, NO_PROGRESS_LIMIT="2", MAX_ITERATIONS="3")

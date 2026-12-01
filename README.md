@@ -318,12 +318,13 @@ verify, judge) can call from its shell; empty, the default, means none.
 | Name | What a run gets | From |
 |---|---|---|
 | `web-guidance` | `modern-web-guidance search "<words>"` and `retrieve "<id>"`: the web platform guides (HTML, CSS, client-side JavaScript, accessibility, performance), searched on this machine | [GoogleChrome/modern-web-guidance-src](https://github.com/GoogleChrome/modern-web-guidance-src), npm `modern-web-guidance`, Apache-2.0 (guides CC-BY-4.0) |
-| `graphify` | `graphify query`, `explain`, `path`, `affected`, `god-nodes`, `cycles`: a graph of the repository's code (files, classes, functions, imports, calls) | [Graphify-Labs/graphify](https://github.com/Graphify-Labs/graphify), PyPI `graphifyy` with its `sql` extra, Apache-2.0 and MIT |
+| `graphify` | `graphify query`, `explain`, `path`, `affected`, `god-nodes`: a graph of the repository's code (files, classes, functions, imports, calls) | [Graphify-Labs/graphify](https://github.com/Graphify-Labs/graphify), PyPI `graphifyy` with its `sql` extra, Apache-2.0 and MIT |
 
 When the loop starts, each named tool is installed once under
 `AGENT_TOOLS_DIR` (default `~/.cache/autoloop/agent-tools`, shared by the
 loops of one host) at the version `WEB_GUIDANCE_VERSION` or
-`GRAPHIFY_VERSION` pins; a new version is a new directory. The guides need
+`GRAPHIFY_VERSION` pins (the core's defaults are releases that were at
+least 14 days old when they were set); a new version is a new directory. The guides need
 `npm` and Node.js 22 or newer on the PATH, graphify needs `python3` with
 `venv`. Each run then gets, on top of the project's prompt and permissions:
 the shims in `log/agent-tools/bin` first on its PATH, the permission to
