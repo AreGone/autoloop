@@ -802,6 +802,13 @@ exit "$rc"
         self.assertTrue(lines[2].endswith("modern-web.mjs search light dismiss dialog"), lines[2])
         self.assertIn("install rc 2", lines)
         self.assertIn("update rc 2", lines)
+        # The calls that ran are on record; the refused ones are not.
+        calls = (self.loop / "log" / "agent-tools-calls.log").read_text().splitlines()
+        self.assertEqual(len(calls), 3, calls)
+        self.assertTrue(calls[0].endswith(" graphify query who calls x"), calls[0])
+        self.assertTrue(calls[2].endswith(" modern-web-guidance search light dismiss dialog"), calls[2])
+        self.assertIn("Ask it first", text)
+        self.assertIn("Say in your result which guide ids you used", text)
         self.assertEqual((self.tmp / "status").read_text(), "")
 
     def test_a_graph_that_cannot_be_built_leaves_graphify_out_of_the_run(self):

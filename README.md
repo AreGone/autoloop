@@ -328,9 +328,13 @@ least 14 days old when they were set); a new version is a new directory. The gui
 `npm` and Node.js 22 or newer on the PATH, graphify needs `python3` with
 `venv`. Each run then gets, on top of the project's prompt and permissions:
 the shims in `log/agent-tools/bin` first on its PATH, the permission to
-call them (`--allowedTools`), and a paragraph that says what each is for
-and that the project's documents overrule a guide
-(`--append-system-prompt`). The code graph is brought up to date with the
+call them (`--allowedTools`), and a paragraph that tells it to ask them
+first (`--append-system-prompt`): the graph before the first search for
+where something is and before a change to a function, class or module; the
+guides before a screen is written, planned or verified, with the guide ids
+named in the run's result, and the project's documents overruling a guide.
+Every call through a shim leaves a line in `log/agent-tools-calls.log`, so
+whether the runs use the tools can be read there. The code graph is brought up to date with the
 working tree before every run (tree-sitter only, no model and no network;
 unchanged files come from its cache, so it takes seconds) and lives in
 `log/agent-tools/graph`.

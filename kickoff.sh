@@ -146,10 +146,12 @@ readonly STAGING_PORTS="${LOG_DIR}/staging.ports"
 readonly STAGING_LOG="${LOG_DIR}/staging.log"
 readonly STAGING_PID="${LOG_DIR}/staging.pid"
 readonly STAGING_CHECK_PID="${LOG_DIR}/staging-check.pid"
-# The agent tools' shims (put first on a run's PATH), the code graph and the output of installs and builds.
+# The agent tools' shims (put first on a run's PATH), the code graph, the output of installs and builds,
+# and one line per call a run made through a shim.
 readonly AGENT_TOOLS_BIN="${LOG_DIR}/agent-tools/bin"
 readonly AGENT_GRAPH_DIR="${LOG_DIR}/agent-tools/graph"
 readonly AGENT_TOOLS_LOG="${LOG_DIR}/agent-tools.log"
+readonly AGENT_TOOLS_CALLS="${LOG_DIR}/agent-tools-calls.log"
 
 # The parts of the loop that do not choose stages, sourced from this checkout: they use the settings
 # above and the functions below (log, notify, progress_field, prompt_file, invoke).
