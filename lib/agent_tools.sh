@@ -143,24 +143,42 @@ exec '${dir}/venv/bin/graphify' \"\$@\" --graph '${AGENT_GRAPH_DIR}/graphify-out
 
 #######################################
 # Bring the code graph up to date with the working tree: files that did not change come from its
-# cache. Code only (tree-sitter, no model, no network); the graph is written under log/, never
+# cache; an update that fails is followed by one build from nothing. Code only (tree-sitter, no model,
+# no network); the graph is written under log/, never
 # into the repository.
 # Returns:
 #   0 the graph is there and current, 1 it could not be built (this run goes without it).
 #######################################
 agent_graph_refresh() {
-  local graphify="${AGENT_TOOLS_DIR}/graphify-${GRAPHIFY_VERSION}/venv/bin/graphify" rc=0
+  local rc=0
   mkdir -p "${AGENT_GRAPH_DIR}"
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "${AGENT_GRAPH_TIMEOUT_S}" "${graphify}" extract "${REPO_ROOT}" --code-only --out "${AGENT_GRAPH_DIR}" \
-      >> "${AGENT_TOOLS_LOG}" 2>&1 || rc=$?
-  else
-    "${graphify}" extract "${REPO_ROOT}" --code-only --out "${AGENT_GRAPH_DIR}" >> "${AGENT_TOOLS_LOG}" 2>&1 || rc=$?
+  agent_graph_extract || rc=$?
+  if (( rc != 0 && rc != 124 )) && [[ -d "${AGENT_GRAPH_DIR}/graphify-out" ]]; then
+    # graphify does not replace a graph by a smaller one when a file gave it nothing, which is what
+    # removed code looks like: the old graph goes and the build starts from nothing.
+    echo "the update of the graph failed (rc ${rc}); building it from nothing" >> "${AGENT_TOOLS_LOG}"
+    rm -rf "${AGENT_GRAPH_DIR}/graphify-out"
+    rc=0
+    agent_graph_extract || rc=$?
   fi
   if (( rc != 0 )) || [[ ! -s "${AGENT_GRAPH_DIR}/graphify-out/graph.json" ]]; then
     log "agent tools: the code graph could not be built (rc ${rc}); this run goes without it (${AGENT_TOOLS_LOG})"
     return 1
   fi
+}
+
+#######################################
+# One build of the code graph from the working tree, within AGENT_GRAPH_TIMEOUT_S where timeout exists.
+# Returns:
+#   graphify's exit status; 124 when the time ran out.
+#######################################
+agent_graph_extract() {
+  local graphify="${AGENT_TOOLS_DIR}/graphify-${GRAPHIFY_VERSION}/venv/bin/graphify"
+  local -a run=("${graphify}" extract "${REPO_ROOT}" --code-only --out "${AGENT_GRAPH_DIR}")
+  if command -v timeout >/dev/null 2>&1; then
+    run=(timeout "${AGENT_GRAPH_TIMEOUT_S}" "${run[@]}")
+  fi
+  "${run[@]}" >> "${AGENT_TOOLS_LOG}" 2>&1
 }
 
 #######################################
