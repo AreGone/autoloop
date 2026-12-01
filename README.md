@@ -106,7 +106,7 @@ telegram.sh status (the hourly timer) reads PROGRESS.md, git log, log/judge.log 
   prompts/plan.md, task.md, verify.md   the project's master prompts (judge.md and dependabot.md optional; core's are the default)
   autoloop.env.example  the settings the project changes; autoloop.env (git-ignored) holds the real values
   log/                  git-ignored: one JSON result per run, kickoff.log, judge.log, the CI logs, evidence,
-                        the staging's log and ports
+                        the staging's log and ports, the agent tools' shims, graph and log
   archive/<milestone>/  committed: each finished milestone's PROGRESS.md, QUESTIONS.md, pull request body, acceptance
 ```
 
@@ -310,6 +310,42 @@ prompt can send the verifier to `http://127.0.0.1:$STAGING_PORT_WEB` (the
 guard lets loopback through); a dev server with hot reload shows the
 implementer's edits before they are committed. `--dry-run` starts nothing.
 
+## Agent tools: guides and a code graph for every run
+
+`AGENT_TOOLS` in `autoloop.env` names aids that every run (plan, task,
+verify, judge) can call from its shell; empty, the default, means none.
+
+| Name | What a run gets | From |
+|---|---|---|
+| `web-guidance` | `modern-web-guidance search "<words>"` and `retrieve "<id>"`: the web platform guides (HTML, CSS, client-side JavaScript, accessibility, performance), searched on this machine | [GoogleChrome/modern-web-guidance-src](https://github.com/GoogleChrome/modern-web-guidance-src), npm `modern-web-guidance`, Apache-2.0 (guides CC-BY-4.0) |
+| `graphify` | `graphify query`, `explain`, `path`, `affected`, `god-nodes`: a graph of the repository's code (files, classes, functions, imports, calls) | [Graphify-Labs/graphify](https://github.com/Graphify-Labs/graphify), PyPI `graphifyy` with its `sql` extra, Apache-2.0 and MIT |
+
+When the loop starts, each named tool is installed once under
+`AGENT_TOOLS_DIR` (default `~/.cache/autoloop/agent-tools`, shared by the
+loops of one host) at the version `WEB_GUIDANCE_VERSION` or
+`GRAPHIFY_VERSION` pins (the core's defaults are releases that were at
+least 14 days old when they were set); a new version is a new directory. The guides need
+`npm` and Node.js 22 or newer on the PATH, graphify needs `python3` with
+`venv`. Each run then gets, on top of the project's prompt and permissions:
+the shims in `log/agent-tools/bin` first on its PATH, the permission to
+call them (`--allowedTools`), and a paragraph that says what each is for
+and that the project's documents overrule a guide
+(`--append-system-prompt`). The code graph is brought up to date with the
+working tree before every run (tree-sitter only, no model and no network;
+unchanged files come from its cache, so it takes seconds) and lives in
+`log/agent-tools/graph`.
+
+Neither tool's own installer runs, and the shims pass only the commands
+that read, so the project gets no `CLAUDE.md` section, no hook, no skill
+directory and no `graphify-out/`; nothing is committed and no project file
+changes. The guides' usage telemetry is off (`DISABLE_TELEMETRY=1` in the
+shim), and no search leaves the machine. A tool that cannot be installed is
+told to the owner once and left out; a graph that cannot be built within
+`AGENT_GRAPH_TIMEOUT_S` leaves graphify out of that run; the loop goes on
+either way, and `log/agent-tools.log` has the output. The guard hook reads
+a query like any command: one that names `curl` or `ssh` as a word is
+blocked as a network command, and the run words it differently.
+
 ## Setting up on a new machine or account
 
 1. Clone the project with `--recurse-submodules`; install the project's
@@ -370,7 +406,7 @@ defined.
 | File | Role |
 |---|---|
 | `kickoff.sh` | the loop: settings, stage choice, invocation, the judge, usage-limit wait, no-progress guard, branch; sources `lib/` |
-| `lib/milestone.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh` | the milestone's files and pull request; the checks of the pull request and the fix task; Dependabot's pull requests; the staging |
+| `lib/milestone.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh`, `lib/agent_tools.sh` | the milestone's files and pull request; the checks of the pull request and the fix task; Dependabot's pull requests; the staging; the agent tools |
 | `telegram.sh` | `send <text>`, `status`, `status-text`, `photo`, `video`, `file`; silent no-op without a token |
 | `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping, `provisional`, `poll` and `carry` for provisional answers |
 | `add_task.py` | writes a task of the wrapper's own into PROGRESS.md: a red Dependabot pull request, an overruled provisional answer |

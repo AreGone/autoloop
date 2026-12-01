@@ -731,6 +731,133 @@ exit "$rc"
         self.assertEqual(args[args.index("--disallowedTools") + 1], "Agent,Workflow")
         self.assertTrue(args[args.index("--disallowedTools") + 2].startswith("--"))
 
+    def install_fake_agent_tools(self, extract_rc: int = 0) -> Path:
+        """Puts both agent tools under a tools directory as a finished install would, and a fake node on the PATH."""
+        tools = self.tmp / "agent-tools"
+        guides = tools / "modern-web-guidance-1.0.1"
+        (guides / "package" / "skills" / "modern-web-guidance").mkdir(parents=True)
+        (guides / "package" / "skills" / "modern-web-guidance" / "modern-web.mjs").write_text("// fake\n")
+        (guides / ".installed").touch()
+        venv_bin = tools / "graphify-0.9.111" / "venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin / "graphify").write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = extract ]; then\n'
+            f"  [ {extract_rc} -eq 0 ] || exit {extract_rc}\n"
+            '  mkdir -p "$5/graphify-out" && echo "{}" > "$5/graphify-out/graph.json"; exit 0\n'
+            "fi\n"
+            'echo "graphify $*"\n'
+        )
+        (venv_bin / "graphify").chmod(0o755)
+        (tools / "graphify-0.9.111" / ".installed").touch()
+        (self.bin / "node").write_text('#!/usr/bin/env bash\necho "node telemetry-off=$DISABLE_TELEMETRY $*"\n')
+        (self.bin / "node").chmod(0o755)
+        return tools
+
+    def fake_recording_args(self, body: str = "") -> str:
+        """A fake claude that records its arguments, runs body and commits."""
+        head = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n{body}\n'
+        return head + FAKE_COMMIT.split("\n", 1)[1]
+
+    def test_no_agent_tools_unless_named(self):
+        self.run_loop(self.fake_recording_args(), "--once")
+        args = (self.tmp / "args").read_text()
+        self.assertNotIn("--allowedTools", args)
+        self.assertNotIn("--append-system-prompt", args)
+        self.assertFalse((self.loop / "log" / "agent-tools").exists())
+
+    def test_unknown_agent_tool_is_a_setup_error(self):
+        result = self.run_loop(FAKE_OK, "--once", AGENT_TOOLS="graphify sonar")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("sonar", result.stderr)
+        self.assertEqual(self.calls(), 0)
+
+    def test_agent_tools_reach_the_run_and_write_nothing_into_the_repository(self):
+        tools = self.install_fake_agent_tools()
+        out = self.tmp / "out"
+        body = (
+            f'{{ graphify query "who calls x"; graphify path a b --graph /elsewhere/graph.json; '
+            f'modern-web-guidance search "light dismiss dialog"; }} > "{out}" 2>&1\n'
+            f'graphify install >> "{out}" 2>&1; echo "install rc $?" >> "{out}"\n'
+            f'modern-web-guidance update >> "{out}" 2>&1; echo "update rc $?" >> "{out}"\n'
+            f'git status --porcelain > "{self.tmp}/status"'
+        )
+        fake = self.fake_recording_args(body)
+        result = self.run_loop(fake, "--once", AGENT_TOOLS="web-guidance graphify", AGENT_TOOLS_DIR=str(tools))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.tmp / "args").read_text().splitlines()
+        allowed = args[args.index("--allowedTools") + 1]
+        self.assertEqual(allowed, "Bash(modern-web-guidance *),Bash(graphify *)")
+        self.assertEqual(args[args.index("--allowedTools") + 2], "--append-system-prompt")
+        text = "\n".join(args)
+        self.assertIn("modern-web-guidance search", text)
+        self.assertIn("graphify query", text)
+        self.assertIn("--output-format", args)
+        graph = self.loop / "log" / "agent-tools" / "graph" / "graphify-out" / "graph.json"
+        self.assertTrue(graph.exists())
+        lines = out.read_text().splitlines()
+        self.assertEqual(lines[0], f"graphify query who calls x --graph {graph}")
+        self.assertEqual(lines[1], "graphify path a b --graph /elsewhere/graph.json")
+        self.assertTrue(lines[2].startswith("node telemetry-off=1 "), lines[2])
+        self.assertTrue(lines[2].endswith("modern-web.mjs search light dismiss dialog"), lines[2])
+        self.assertIn("install rc 2", lines)
+        self.assertIn("update rc 2", lines)
+        self.assertEqual((self.tmp / "status").read_text(), "")
+
+    def test_a_graph_that_cannot_be_built_leaves_graphify_out_of_the_run(self):
+        tools = self.install_fake_agent_tools(extract_rc=1)
+        fake = self.fake_recording_args()
+        result = self.run_loop(fake, "--once", AGENT_TOOLS="web-guidance graphify", AGENT_TOOLS_DIR=str(tools))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 1)
+        args = (self.tmp / "args").read_text().splitlines()
+        self.assertEqual(args[args.index("--allowedTools") + 1], "Bash(modern-web-guidance *)")
+        self.assertNotIn("graphify query", "\n".join(args))
+        self.assertIn("code graph could not be built", result.stdout)
+
+    def test_web_guidance_is_installed_from_npm_at_the_pinned_version(self):
+        self.install_fake_agent_tools()
+        tools = self.tmp / "fresh-tools"
+        package = self.tmp / "pack" / "package" / "skills" / "modern-web-guidance"
+        package.mkdir(parents=True)
+        (package / "modern-web.mjs").write_text("// fake\n")
+        (self.bin / "npm").write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" > "{self.tmp}/npm-args"\n'
+            f'tar -czf guides.tgz -C "{self.tmp}/pack" package && echo guides.tgz\n'
+        )
+        (self.bin / "npm").chmod(0o755)
+        fake = self.fake_recording_args()
+        result = self.run_loop(fake, "--once", AGENT_TOOLS="web-guidance", AGENT_TOOLS_DIR=str(tools))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.tmp / "npm-args").read_text().strip(), "pack --silent modern-web-guidance@1.0.1")
+        installed = tools / "modern-web-guidance-1.0.1"
+        self.assertTrue((installed / ".installed").exists())
+        self.assertTrue((installed / "package" / "skills" / "modern-web-guidance" / "modern-web.mjs").exists())
+        self.assertFalse((installed / "guides.tgz").exists())
+        self.assertIn("Bash(modern-web-guidance *)", (self.tmp / "args").read_text())
+        # A second start finds the finished install and does not ask npm again.
+        (self.tmp / "npm-args").unlink()
+        self.run_loop(fake, "--once", AGENT_TOOLS="web-guidance", AGENT_TOOLS_DIR=str(tools))
+        self.assertFalse((self.tmp / "npm-args").exists())
+
+    def test_a_tool_that_cannot_be_installed_is_left_out_and_the_loop_goes_on(self):
+        self.install_fake_agent_tools()
+        (self.bin / "npm").write_text("#!/usr/bin/env bash\necho no registry >&2; exit 1\n")
+        (self.bin / "npm").chmod(0o755)
+        tools = self.tmp / "fresh-tools"
+        fake = self.fake_recording_args()
+        # PIP_NO_INDEX: pip finds no graphifyy without asking the network.
+        result = self.run_loop(
+            fake, "--once", AGENT_TOOLS="web-guidance graphify", AGENT_TOOLS_DIR=str(tools), PIP_NO_INDEX="1"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 1)
+        self.assertNotIn("--allowedTools", (self.tmp / "args").read_text())
+        self.assertIn("could not install: web-guidance graphify", result.stdout)
+        self.assertFalse((tools / "modern-web-guidance-1.0.1" / ".installed").exists())
+        self.assertFalse((tools / "graphify-0.9.111" / ".installed").exists())
+
     def test_a_commit_resets_the_counter(self):
         result = self.run_loop(FAKE_COMMIT_SECOND, NO_PROGRESS_LIMIT="2", MAX_ITERATIONS="3")
         self.assertEqual(result.returncode, 0, result.stderr)

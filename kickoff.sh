@@ -21,8 +21,8 @@
 # holds the prompts, autoloop.env, log/ and archive/; nothing is written here.
 # The parts that do not choose stages live in lib/ next to this file and are
 # sourced from it: the milestone's files and pull request (milestone.sh), the
-# checks of a pull request (pr.sh), Dependabot's pull requests (dependabot.sh)
-# and the staging (staging.sh); progress.py reads PROGRESS.md and result.py
+# checks of a pull request (pr.sh), Dependabot's pull requests (dependabot.sh),
+# the staging (staging.sh) and the aids a run can call (agent_tools.sh); progress.py reads PROGRESS.md and result.py
 # a run's result file for all of them.
 #
 # Usage: core/kickoff.sh [--once] [--dry-run] [--print-stage]
@@ -115,6 +115,14 @@ readonly PR_BODY_MAX_CHARS="${PR_BODY_MAX_CHARS:-60000}"
 readonly GIT_REMOTE="${GIT_REMOTE:-origin}"
 readonly BASE_BRANCH="${BASE_BRANCH:-main}"
 readonly PERMISSION_MODE="${PERMISSION_MODE:-acceptEdits}"
+# Aids every run can call from its shell (lib/agent_tools.sh), words: web-guidance (the web platform
+# guides of GoogleChrome/modern-web-guidance) and graphify (a graph of the repository's code); empty
+# means none. Each is installed once under AGENT_TOOLS_DIR at the version pinned here.
+readonly AGENT_TOOLS="${AGENT_TOOLS:-}"
+readonly AGENT_TOOLS_DIR="${AGENT_TOOLS_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/autoloop/agent-tools}"
+readonly WEB_GUIDANCE_VERSION="${WEB_GUIDANCE_VERSION:-1.0.1}"
+readonly GRAPHIFY_VERSION="${GRAPHIFY_VERSION:-0.9.111}"
+readonly AGENT_GRAPH_TIMEOUT_S="${AGENT_GRAPH_TIMEOUT_S:-600}"
 readonly CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 
 once=0
@@ -138,6 +146,10 @@ readonly STAGING_PORTS="${LOG_DIR}/staging.ports"
 readonly STAGING_LOG="${LOG_DIR}/staging.log"
 readonly STAGING_PID="${LOG_DIR}/staging.pid"
 readonly STAGING_CHECK_PID="${LOG_DIR}/staging-check.pid"
+# The agent tools' shims (put first on a run's PATH), the code graph and the output of installs and builds.
+readonly AGENT_TOOLS_BIN="${LOG_DIR}/agent-tools/bin"
+readonly AGENT_GRAPH_DIR="${LOG_DIR}/agent-tools/graph"
+readonly AGENT_TOOLS_LOG="${LOG_DIR}/agent-tools.log"
 
 # The parts of the loop that do not choose stages, sourced from this checkout: they use the settings
 # above and the functions below (log, notify, progress_field, prompt_file, invoke).
@@ -150,6 +162,8 @@ source "${HERE}/lib/pr.sh"
 source "${HERE}/lib/dependabot.sh"
 # shellcheck source=lib/staging.sh
 source "${HERE}/lib/staging.sh"
+# shellcheck source=lib/agent_tools.sh
+source "${HERE}/lib/agent_tools.sh"
 
 #######################################
 # Log a line with a UTC timestamp to stdout and the run log.
@@ -275,7 +289,16 @@ invoke() {
   prompt="$(cat "${prompt_file}")"
   # No subagents: they run in the background, and a run that ends its turn to wait for one never hears back.
   local -a cmd=("${CLAUDE_BIN}" -p "${prompt}" --model "${model}" --max-turns "${max_turns}"
-    --disallowedTools "Agent,Workflow" --output-format json --permission-mode "${PERMISSION_MODE}")
+    --disallowedTools "Agent,Workflow")
+  local run_path="${PATH}"
+  if ! (( dry_run )); then
+    agent_tools_args
+    if (( ${#AGENT_TOOL_ARGS[@]} )); then
+      cmd+=("${AGENT_TOOL_ARGS[@]}")
+      run_path="${AGENT_TOOLS_BIN}:${PATH}"
+    fi
+  fi
+  cmd+=(--output-format json --permission-mode "${PERMISSION_MODE}")
   if (( dry_run )); then
     log "dry-run ${stage}: ${cmd[*]:0:1} -p <${prompt_file}> --model ${model} --max-turns ${max_turns}"
     return 0
@@ -283,9 +306,9 @@ invoke() {
   log "stage ${stage} (${model}, max ${max_turns} turns) -> ${out_file}"
   local rc=0
   if command -v timeout >/dev/null 2>&1; then
-    (cd "${REPO_ROOT}" && timeout "${STAGE_TIMEOUT_S}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
+    (cd "${REPO_ROOT}" && PATH="${run_path}" timeout "${STAGE_TIMEOUT_S}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
   else
-    (cd "${REPO_ROOT}" && "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
+    (cd "${REPO_ROOT}" && PATH="${run_path}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
   fi
   if (( rc == 124 )); then
     log "stage ${stage} hit the ${STAGE_TIMEOUT_S}s timeout"
@@ -519,6 +542,17 @@ check_settings() {
     echo "STAGING_CHECK_S must be a number of seconds, got '${STAGING_CHECK_S}'" >&2
     exit 3
   fi
+  local tool
+  for tool in ${AGENT_TOOLS}; do
+    case "${tool}" in
+      web-guidance|graphify) ;;
+      *) echo "AGENT_TOOLS knows web-guidance and graphify, got '${tool}'" >&2; exit 3 ;;
+    esac
+  done
+  if [[ ! "${AGENT_GRAPH_TIMEOUT_S}" =~ ^[0-9]+$ ]]; then
+    echo "AGENT_GRAPH_TIMEOUT_S must be a number of seconds, got '${AGENT_GRAPH_TIMEOUT_S}'" >&2
+    exit 3
+  fi
 }
 
 main() {
@@ -534,6 +568,7 @@ main() {
     exit 3
   fi
   ensure_branch
+  (( dry_run )) || agent_tools_setup
   staging_start
 
   local iteration=0 no_progress=0 no_commit=0 no_progress_blocks=0 judge_allowed=1 progress_repairs=0 limit_backoff_s="${LIMIT_SLEEP_DEFAULT_S}"
