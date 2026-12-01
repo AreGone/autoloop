@@ -9,7 +9,9 @@
 # settings pin. A run reaches it through a shim in log/agent-tools/bin that passes only the commands
 # that read: neither tool's installer runs, so nothing is written into the project (no CLAUDE.md
 # section, no hook, no skill directory), the guides' usage telemetry is off, and the graph lives in
-# log/agent-tools/graph. A tool that cannot be installed or built is left out of the runs and the
+# log/agent-tools/graph. The paragraph a run gets tells it to ask the tools first, and every call
+# through a shim leaves a line in log/agent-tools-calls.log, so whether the runs use them can be read.
+# A tool that cannot be installed or built is left out of the runs and the
 # loop goes on without it.
 #
 # Part of the autoloop core: kickoff.sh sources this file from its own checkout (lib/agent_tools.sh)
@@ -93,6 +95,7 @@ case " ${allowed} " in
   *" \${1:-} "*) ;;
   *) echo "${name}: in this loop only these commands run: ${allowed}" >&2; exit 2 ;;
 esac
+echo "\$(date -u +%Y-%m-%dT%H:%M:%SZ) ${name} \$*" >> '${AGENT_TOOLS_CALLS}' 2>/dev/null || true
 ${run}
 EOF
   chmod +x "${AGENT_TOOLS_BIN}/${name}"
@@ -172,23 +175,27 @@ agent_tools_args() {
   local allowed="" text=""
   if agent_tool_in web-guidance "${AGENT_TOOLS_READY}"; then
     allowed+=",Bash(modern-web-guidance *)"
-    text+="Web platform guides (Modern Web Guidance ${WEB_GUIDANCE_VERSION}) are installed on this machine. Before you \
-write or change the HTML, CSS or client-side JavaScript of a screen (a dialog, popover, form, table, layout, \
-animation, accessibility, loading performance), run \`modern-web-guidance search \"<2 to 5 English words naming one \
-UI pattern or platform feature>\"\`, then \`modern-web-guidance retrieve \"<id>[,<id>]\"\` for the entries that fit, \
-and check what you wrote against them. Not for backend, test, build or infrastructure work. Where a guide and the \
-project's documents differ, the documents hold. Call the command as written here, never through npx.
+    text+="Web platform guides (Modern Web Guidance ${WEB_GUIDANCE_VERSION}) are installed on this machine, and a run \
+that touches a screen uses them. Before you write, change or plan the HTML, CSS or client-side JavaScript of a screen \
+(a dialog, popover, form, table, layout, animation, accessibility, loading performance), run \`modern-web-guidance \
+search \"<2 to 5 English words naming one UI pattern or platform feature>\"\`, then \`modern-web-guidance retrieve \
+\"<id>[,<id>]\"\` for the entries that fit, and hold the work against them: a run that writes follows them, a run that \
+plans names the guide ids in the task's brief, a run that verifies retrieves the guides of what changed and reopens \
+the task on a departure the project's documents do not ask for. Where a guide and the project's documents differ, \
+the documents hold. Say in your result which guide ids you used. Not for backend, test, build or infrastructure work. \
+Call the command as written here, never through npx.
 
 "
   fi
   if agent_tool_in graphify "${AGENT_TOOLS_READY}" && agent_graph_refresh; then
     allowed+=",Bash(graphify *)"
     text+="A graph of this repository's code (files, classes, functions, imports, calls; built from the working tree \
-as this run started) answers where something is and what depends on it, often in fewer steps than searching: \
-\`graphify query \"<question>\"\`, \`graphify explain \"<name>\"\`, \`graphify path \"<A>\" \"<B>\"\`, \`graphify \
-affected \"<name>\"\` (what a change to it reaches), \`graphify god-nodes\`. It names files and \
-lines: read them before you rely on an answer. It does not see what this run edits, and the project's Markdown \
-documents are not in it.
+as this run started) is on this machine. Ask it first: before your first grep, find or glob for where something is \
+defined, used or called, run \`graphify query \"<question>\"\` or \`graphify explain \"<name>\"\`; before you change \
+or verify a change to a function, class or module, run \`graphify affected \"<name>\"\` and look at what it reaches; \
+\`graphify path \"<A>\" \"<B>\"\` shows how two things connect and \`graphify god-nodes\` the most connected ones. \
+Search by hand for what the graph did not answer. It names files and lines: read them before you rely on an answer. \
+It does not see what this run edits, and the project's Markdown documents are not in it.
 
 "
   fi
