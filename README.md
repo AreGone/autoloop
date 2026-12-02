@@ -344,8 +344,10 @@ that read, so the project gets no `CLAUDE.md` section, no hook, no skill
 directory and no `graphify-out/`; nothing is committed and no project file
 changes. The guides' usage telemetry is off (`DISABLE_TELEMETRY=1` in the
 shim), and no search leaves the machine. A tool that cannot be installed is
-told to the owner once and left out; a graph that cannot be built within
-`AGENT_GRAPH_TIMEOUT_S` leaves graphify out of that run; the loop goes on
+told to the owner once and left out; an update of the graph that fails (graphify
+does not replace a graph by a smaller one, as after removed code) is
+followed by one build from nothing, and a graph that still cannot be built,
+or not within `AGENT_GRAPH_TIMEOUT_S`, leaves graphify out of that run; the loop goes on
 either way, and `log/agent-tools.log` has the output. The guard hook reads
 a query like any command: one that names `curl` or `ssh` as a word is
 blocked as a network command, and the run words it differently.

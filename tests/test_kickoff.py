@@ -822,6 +822,25 @@ exit "$rc"
         self.assertNotIn("graphify query", "\n".join(args))
         self.assertIn("code graph could not be built", result.stdout)
 
+    def test_a_graph_update_that_is_refused_is_built_again_from_nothing(self):
+        tools = self.install_fake_agent_tools()
+        # As graphify does after removed code: an update over an existing graph fails, a first build succeeds.
+        (tools / "graphify-0.9.111" / "venv" / "bin" / "graphify").write_text(
+            "#!/usr/bin/env bash\n"
+            '[ "$1" = extract ] || exit 0\n'
+            'if [ -e "$5/graphify-out/graph.json" ]; then echo refusing to overwrite; exit 1; fi\n'
+            'mkdir -p "$5/graphify-out" && echo "{\\"fresh\\": true}" > "$5/graphify-out/graph.json"\n'
+        )
+        out = self.loop / "log" / "agent-tools" / "graph" / "graphify-out"
+        out.mkdir(parents=True)
+        (out / "graph.json").write_text('{"old": true}\n')
+        fake = self.fake_recording_args()
+        result = self.run_loop(fake, "--once", AGENT_TOOLS="graphify", AGENT_TOOLS_DIR=str(tools))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Bash(graphify *)", (self.tmp / "args").read_text())
+        self.assertIn("fresh", (out / "graph.json").read_text())
+        self.assertNotIn("could not be built", result.stdout)
+
     def test_web_guidance_is_installed_from_npm_at_the_pinned_version(self):
         self.install_fake_agent_tools()
         tools = self.tmp / "fresh-tools"
