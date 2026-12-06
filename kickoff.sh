@@ -28,10 +28,11 @@
 # Usage: core/kickoff.sh [--once] [--dry-run] [--print-stage]
 #   --once         run a single stage and exit (for testing the wrapper)
 #   --dry-run      print the stage and the claude command, run nothing
-#   --print-stage  print the next stage (plan, task, verify, blocked, bad_progress, ...) and exit
+#   --print-stage  print the next stage (plan, task, verify, blocked, stopped, bad_progress, ...) and exit
 #
 # Configuration: <project autoloop dir>/autoloop.env (copy autoloop.env.example;
-# git-ignored). Exit codes: 0 milestone done or iteration cap reached,
+# git-ignored). Exit codes: 0 milestone done or iteration cap reached (the cap
+# leaves STATUS STOPPED, which the next start sets back to RUNNING),
 # 2 blocked with no answer path (question in QUESTIONS.md, Telegram not
 # configured or no answer within ANSWER_WAIT_S), 3 setup error,
 # 4 usage limit wait longer than LIMIT_NOTIFY_HOURS.
@@ -557,6 +558,35 @@ check_settings() {
   fi
 }
 
+#######################################
+# The cap ends the wrapper with work left, so PROGRESS.md says it: STATUS RUNNING becomes STOPPED with a Log
+# line, committed, and the hourly status report shows that the loop is down. BLOCKED and MILESTONE_DONE stay
+# as they are: they already say what the loop waits for, and the next start needs them.
+#######################################
+mark_stopped() {
+  local stamp
+  [[ "$(progress_field STATUS)" == "RUNNING" ]] || return 0
+  stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  sed -i.bak -e '1s/^STATUS: .*/STATUS: STOPPED/' -e "s/^UPDATED: .*/UPDATED: ${stamp}/" "${PROGRESS}" && rm -f "${PROGRESS}.bak"
+  printf -- '- %s wrapper: stopped at the iteration cap %s with work left; starting the loop again continues.\n' \
+    "${stamp}" "${MAX_ITERATIONS}" >> "${PROGRESS}"
+  git add PROGRESS.md && git commit -q -m "autoloop: stopped at the iteration cap ${MAX_ITERATIONS}" || true
+}
+
+#######################################
+# A start after the cap: STATUS STOPPED goes back to RUNNING, committed. A dry run changes nothing.
+#######################################
+resume_stopped() {
+  [[ "$(progress_field STATUS)" == "STOPPED" ]] || return 0
+  if (( dry_run )); then
+    log "dry-run: would set STATUS RUNNING (STOPPED at the iteration cap)"
+    return 0
+  fi
+  sed -i.bak -e '1s/^STATUS: .*/STATUS: RUNNING/' -e "s/^UPDATED: .*/UPDATED: $(date -u +%Y-%m-%dT%H:%M:%SZ)/" "${PROGRESS}" && rm -f "${PROGRESS}.bak"
+  git add PROGRESS.md && git commit -q -m "autoloop: started again after the iteration cap" || true
+  log "STATUS STOPPED (the iteration cap): set RUNNING, continuing"
+}
+
 main() {
   cd "${REPO_ROOT}"
   [[ -f "${PROGRESS}" ]] || { echo "missing ${PROGRESS}" >&2; exit 3; }
@@ -570,6 +600,7 @@ main() {
     exit 3
   fi
   ensure_branch
+  resume_stopped
   (( dry_run )) || agent_tools_setup
   staging_start
 
@@ -659,8 +690,11 @@ main() {
         start_next_milestone "${next_ms}" || exit 3
         notify "autoloop: ${done_ms} merged; starting ${next_ms} ($(milestone_title "${next_ms}"))."
         continue ;;
+      stopped)
+        log "STATUS STOPPED: the iteration cap ended the last run; a start sets it RUNNING"
+        exit 0 ;;
       bad_status)
-        log "PROGRESS.md STATUS line is not RUNNING/BLOCKED/MILESTONE_DONE"
+        log "PROGRESS.md STATUS line is not RUNNING/BLOCKED/MILESTONE_DONE/STOPPED"
         exit 3 ;;
       bad_progress)
         log "PROGRESS.md has a task field outside a task: $(orphan_field)"
@@ -746,7 +780,8 @@ main() {
     fi
   done
   log "iteration cap ${MAX_ITERATIONS} reached"
-  notify "autoloop: iteration cap reached on $(progress_field MILESTONE); restart to continue"
+  mark_stopped
+  notify "autoloop: iteration cap ${MAX_ITERATIONS} reached on $(progress_field MILESTONE), STATUS $(progress_field STATUS): the loop is down, start it again to continue"
 }
 
 main "$@"

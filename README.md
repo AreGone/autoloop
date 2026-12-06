@@ -62,6 +62,9 @@ kickoff.sh loop
   ├── [!] or [ ] or [~] task -> task run    (TASK_MODEL or the task's model: line, prompts/task.md)
   └── all verified           -> plan run runs the milestone acceptance
 usage limit  -> sleep until reset (or default, doubling); exit 4 when longer than LIMIT_NOTIFY_HOURS
+iteration cap -> after MAX_ITERATIONS stages the wrapper exits 0: STATUS RUNNING becomes STOPPED with a Log
+                line (committed, Telegram), so PROGRESS.md and the hourly report show the loop is down; the
+                next start sets RUNNING and continues. BLOCKED and MILESTONE_DONE are left as they are
 no progress  -> after NO_PROGRESS_LIMIT runs without a commit: STATUS BLOCKED with a question that names
                 the last result file and quotes what that run said (RUN_REASON_CHARS, 700); the
                 Telegram message carries the same quote; the judge reads it first, then the owner;
@@ -386,7 +389,7 @@ tools/autoloop/core/service/install.sh install
    the installer refuses a name whose unit already belongs to another
    checkout. The loop restarts on a crash after ten minutes, but not after
    the exits that need a human (milestone done, blocked without an answer
-   path, setup error, usage cap): start it again with
+   path, setup error, usage cap, iteration cap): start it again with
    `systemctl start <name>` once you have acted. Follow it with
    `journalctl -u <name> -f` and `tools/autoloop/log/kickoff.log`.
    `install.sh disable` stops both units and keeps them; `install.sh

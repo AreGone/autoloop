@@ -328,6 +328,10 @@ class WrapperTest(unittest.TestCase):
     def read(self, name: str) -> str:
         return (self.repo / name).read_text()
 
+    def assert_running_at_the_cap(self) -> None:
+        """The loop was RUNNING when the iteration cap ended it: the cap writes STOPPED over RUNNING only."""
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: STOPPED\n"), self.read("PROGRESS.md")[:40])
+
     def run_loop(self, fake: str | None = None, *args: str, **env: str) -> subprocess.CompletedProcess:
         """Runs the project's wrapper path with a fake claude; returns the completed process."""
         claude = self.tmp / "fake_claude"
@@ -722,7 +726,43 @@ exit "$rc"
         result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="3")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), 3)
-        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+
+    def test_the_cap_leaves_status_stopped_committed_with_a_log_line(self):
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        progress = self.read("PROGRESS.md")
+        self.assertTrue(progress.startswith("STATUS: STOPPED\n"), progress[:40])
+        self.assertNotIn("UPDATED: 2026-11-01T00:00:00Z", progress)
+        self.assertRegex(progress.splitlines()[-1], r"^- \S+Z wrapper: stopped at the iteration cap 2 with work left")
+        self.assertEqual(git(self.repo, "status", "--porcelain", "PROGRESS.md"), "")
+        self.assertIn("autoloop: stopped at the iteration cap 2", git(self.repo, "log", "--format=%s"))
+        self.assertEqual(self.stage(progress), "stopped")
+
+    def test_a_start_after_the_cap_sets_running_and_goes_on(self):
+        self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="1")
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: STOPPED\n"))
+        result = self.run_loop(FAKE_COMMIT, "--once")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 2)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING\n"))
+        self.assertIn("autoloop: started again after the iteration cap", git(self.repo, "log", "--format=%s"))
+        self.assertEqual(git(self.repo, "status", "--porcelain", "PROGRESS.md"), "")
+
+    def test_a_dry_run_leaves_stopped_as_it_is(self):
+        self.write_progress(HEADER.replace("STATUS: RUNNING", "STATUS: STOPPED") + TASK + LOG)
+        result = self.run_loop(FAKE_COMMIT, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 0)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: STOPPED\n"))
+
+    def test_the_cap_keeps_blocked(self):
+        # BLOCKED already says what the loop waits for, and the next start needs it to ask again.
+        self.write_progress(BLOCKED_HEADER + TASK + LOG)
+        (self.repo / "QUESTIONS.md").write_text(QUESTIONS_HEADER + PASSED_Q)
+        git(self.repo, "commit", "-q", "-am", "blocked")
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: BLOCKED\n"))
 
     def test_runs_cannot_start_subagents(self):
         fake = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n' + FAKE_COMMIT.split("\n", 1)[1]
@@ -888,7 +928,7 @@ exit "$rc"
         result = self.run_loop(FAKE_COMMIT_SECOND, NO_PROGRESS_LIMIT="2", MAX_ITERATIONS="3")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), 3)
-        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+        self.assert_running_at_the_cap()
 
     def test_usage_limit_waits_and_is_not_counted_as_no_progress(self):
         # The first run reports the 5-hour limit: the wrapper sleeps (the default, as the reset is not parsable)
@@ -898,7 +938,7 @@ exit "$rc"
         self.assertEqual(self.calls(), 2)
         self.assertIn("usage limit: sleeping 1s", result.stdout)
         self.assertNotIn("no commit and no PROGRESS.md change", result.stdout)
-        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+        self.assert_running_at_the_cap()
         self.assertNotIn("\n## Q1 (2026-", self.read("QUESTIONS.md"))
 
     def test_limit_reset_clock_time_becomes_an_epoch(self):
@@ -932,7 +972,7 @@ exit "$rc"
         result = self.run_loop(FAKE_JUDGE_ANSWERS, MAX_ITERATIONS="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), 1)
-        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+        self.assert_running_at_the_cap()
         self.assertIn("(judge, 2026-11-01)", self.read("QUESTIONS.md"))
         self.assertIn("| 8080 (judge) |", self.read("DECISIONS.md"))
         judge_log = (self.loop / "log" / "judge.log").read_text()
@@ -948,7 +988,7 @@ exit "$rc"
         self.block_with_question()
         result = self.run_loop(FAKE_JUDGE_ANSWERS_OPTION, MAX_ITERATIONS="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+        self.assert_running_at_the_cap()
         self.assertIn("Q1 answered: (a). TECH_STACK.md section 2 (judge, 2026-11-01)", result.stdout)
         self.assertEqual(self.qa("list", "--ids").stdout.strip(), "")
 
@@ -1003,8 +1043,8 @@ exit "$rc"
         self.block_with_question()
         result = self.run_loop(FAKE_JUDGE_ANSWERS, MAX_ITERATIONS="1", FAKE_FORGET_STATUS="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
-        self.assertEqual(git(self.repo, "log", "-1", "--format=%s"), "autoloop: STATUS RUNNING after the judge run\n")
+        self.assert_running_at_the_cap()
+        self.assertIn("autoloop: STATUS RUNNING after the judge run\n", git(self.repo, "log", "-2", "--format=%s"))
         self.assertIn("STATUS set to RUNNING by the wrapper", (self.loop / "log" / "judge.log").read_text())
 
     def test_judge_passes_and_the_owner_is_asked_with_the_reason(self):
@@ -1041,7 +1081,7 @@ exit "$rc"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), 1)
         self.assertIn("judge run on Q1", result.stdout)
-        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: RUNNING"))
+        self.assert_running_at_the_cap()
 
     def test_judge_once_stops_after_the_judge_run(self):
         self.block_with_question()
@@ -1055,9 +1095,12 @@ exit "$rc"
         self.run_loop(FAKE_JUDGE_ANSWERS, MAX_ITERATIONS="1")
         result = self.telegram("status-text")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("autoloop M1 | RUNNING | autoloop/M1", result.stdout)
+        self.assertIn("autoloop M1 | STOPPED | autoloop/M1", result.stdout)
         self.assertIn("open 1, in progress 0, reopened 0, done 0 (verifying 0)", result.stdout)
-        self.assertIn("commits since the last report:\n- Judge: answered Q1", result.stdout)
+        self.assertIn(
+            "commits since the last report:\n- autoloop: stopped at the iteration cap 1\n- Judge: answered Q1",
+            result.stdout,
+        )
         self.assertRegex(result.stdout, r"judge:\n\d\d:\d\d Q1 answered: 8080")
         # Sending (not configured: printed) remembers the time; the next report starts there.
         sent = self.telegram("status")
@@ -2146,7 +2189,7 @@ exit "$rc"
         self.assertEqual(sorted(ports), ["api", "web"])
         self.assertGreaterEqual(min(ports.values()), 61100)
         self.assertNotEqual(ports["web"], ports["api"])
-        start = git(self.repo, "rev-parse", "HEAD~3").strip()[:7]
+        start = git(self.repo, "rev-parse", "HEAD~4").strip()[:7]
         self.assertIn(
             f"telegram (not configured): autoloop: staging for M1 at {start}: web http://stage.invalid:{ports['web']}, "
             f"api http://stage.invalid:{ports['api']}. It follows every commit; the services' output is in "
@@ -2172,8 +2215,8 @@ exit "$rc"
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         port = self.ports()["web"]
-        start = git(self.repo, "rev-parse", "HEAD~2").strip()[:7]
-        after = git(self.repo, "rev-parse", "HEAD~1").strip()[:7]
+        start = git(self.repo, "rev-parse", "HEAD~3").strip()[:7]
+        after = git(self.repo, "rev-parse", "HEAD~2").strip()[:7]
         self.assertIn(
             f"autoloop: staging for M1 at {start}: web http://stage.invalid:{port}. It follows", result.stdout
         )
@@ -2251,7 +2294,7 @@ exit "$rc"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         port = self.ports()["web"]
-        start = git(self.repo, "rev-parse", "HEAD~2").strip()[:7]
+        start = git(self.repo, "rev-parse", "HEAD~3").strip()[:7]
         self.assertIn(
             f"autoloop: staging for M1 at {start}: web http://stage.invalid:{port}. It follows", result.stdout
         )
@@ -2278,7 +2321,7 @@ exit "$rc"
         self.assertEqual(result.stderr, "")
         port = self.ports()["web"]
         self.assertEqual(self.staging_lines(), ["up", "built", f"check {port}", "up", "built"])
-        start = git(self.repo, "rev-parse", "HEAD~2").strip()[:7]
+        start = git(self.repo, "rev-parse", "HEAD~3").strip()[:7]
         self.assertIn(f"staging check at {start} passed", result.stdout)
         self.assertEqual(result.stdout.count("staging check started at "), 2)
         self.assertEqual(self.read("tools/autoloop/log/staging.log").count(" check at "), 2)
@@ -2289,7 +2332,7 @@ exit "$rc"
         env = self.staging_env(61900, STAGING_READY_S="0")
         result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="2", STAGING_UP="true", STAGING_CHECK="exit 4", **env)
         self.assertEqual(result.returncode, 0, result.stderr)
-        start = git(self.repo, "rev-parse", "HEAD~2").strip()[:7]
+        start = git(self.repo, "rev-parse", "HEAD~3").strip()[:7]
         self.assertIn(f"staging check at {start} failed (exit 4); see ", result.stdout)
         result = self.run_loop(
             FAKE_COMMIT,
@@ -2300,7 +2343,7 @@ exit "$rc"
             **env,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        start = git(self.repo, "rev-parse", "HEAD~2").strip()[:7]
+        start = git(self.repo, "rev-parse", "HEAD~3").strip()[:7]
         self.assertIn(f"staging check at {start} still ran after 1s; stopped", result.stdout)
         self.assertEqual(self.staging_lines(), [])
         self.assertFalse((self.loop / "log" / "staging-check.pid").exists())

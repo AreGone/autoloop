@@ -5,7 +5,7 @@ Usage:
                                     without whitespace
   progress.py <file> counts         "open inprogress reopened done verifying": the tasks by state ([ ], [~],
                                     [!], [x]) and the done ones whose verified: line is still empty
-  progress.py <file> stage          the next stage: blocked, milestone_done or bad_status from STATUS;
+  progress.py <file> stage          the next stage: blocked, milestone_done, stopped or bad_status from STATUS;
                                     bad_progress for a task field outside a task; else plan (no tasks, or all
                                     done and verified), verify (a done task not yet verified) or task
   progress.py <file> orphan         the first task field outside a task or repeated within one (a lost task
@@ -83,6 +83,8 @@ def stage(lines: list[str]) -> str:
         return "blocked"
     if status == "MILESTONE_DONE":
         return "milestone_done"
+    if status == "STOPPED":
+        return "stopped"
     if status != "RUNNING":
         return "bad_status"
     if orphan(lines):
