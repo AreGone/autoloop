@@ -222,6 +222,34 @@ prompt can send the verifier to `http://127.0.0.1:$STAGING_PORT_WEB` (the
 guard lets loopback through); a dev server with hot reload shows the
 implementer's edits before they are committed. `--dry-run` starts nothing.
 
+## Reporting to Sprintly
+
+With `SPRINTLY_URL` and `SPRINTLY_TOKEN` in `autoloop.env`, the loop mirrors itself onto a project's
+"agent workstreams" board in [Sprintly](https://github.com/masein/Sprintly), where the team reads it
+next to their own board. One way: the files here stay the source of truth, Sprintly is made to match
+them, and nothing is read back; questions are still answered in QUESTIONS.md or over Telegram.
+
+| In the loop's files | In Sprintly |
+|---|---|
+| `## M<n>: title` in MILESTONES.md, in order | a workstream: done before the current one, in progress for the current one (verification while its pull request waits), planned after it |
+| a task of PROGRESS.md, `- [ ] T<id> title` | a card `M<n>.T<id>` under the current workstream: `[ ]` planned, `[~]` in progress, `[!]` in progress and marked reopened, `[x]` verification until `verified:` is filled, then done |
+| `STATUS:` and what the wrapper is doing | the loop's status: running (plan, task, verify), blocked (with the open questions), waiting for merge (with the pull request), sleeping (usage limit), stopped, finished |
+| the wrapper being alive | a heartbeat every `SPRINTLY_HEARTBEAT_S` seconds; Sprintly shows the loop as live, or stale once they stop |
+
+The wrapper sends a snapshot before every run and when its status changes, and a last one when it
+exits. The runs themselves send nothing (the guard keeps them off the network). Sprintly being down or
+refusing the key is one line in `log/kickoff.log` and never stops the loop.
+
+Set up: a project lead opens the project's **agent workstreams** page in Sprintly and creates the
+agent key (shown once), puts the two lines it shows into `autoloop.env`, then:
+
+```sh
+python3 -I tools/autoloop/core/sprintly.py check      # which project the key speaks for
+python3 -I tools/autoloop/core/sprintly.py backfill   # once: the tasks of the milestones already archived
+```
+
+`python3 -I tools/autoloop/core/sprintly.py snapshot` prints what a sync would send without sending it.
+
 ## Setting up on a new machine or account
 
 1. Clone the project with `--recurse-submodules`; install the project's
@@ -287,6 +315,7 @@ defined.
 | `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping |
 | `ci_task.py` | writes the "Make CI green" task into PROGRESS.md when a pull request check fails; its acceptance is `CI_FIX_ACCEPTANCE` and then the innermost failed make target of each failed job |
 | `progress.py` | reads PROGRESS.md for the wrapper and the status report: a header field, the task counts, the next stage, a task field outside a task, the next task's model |
+| `sprintly.py` | reports the loop to Sprintly, one way: `sync` (the roadmap, the current milestone's tasks, the open questions, the loop's status), `heartbeat` and `beat` (still running), `stopped`, `backfill` (the archived milestones' tasks, once), `check` and `snapshot` (print, send nothing); does nothing without `SPRINTLY_URL` and `SPRINTLY_TOKEN` |
 | `result.py` | reads a run's JSON result file for the wrapper: its text, the one-line reason, the outcome (ok, usage limit with the reset time, not logged in, error) and a triage run's verdict |
 | `prompts/judge.md` | the judge's prompt; a project's `prompts/judge.md` replaces it |
 | `prompts/dependabot.md` | the judge's prompt for a red pull request of Dependabot; a project's `prompts/dependabot.md` replaces it |

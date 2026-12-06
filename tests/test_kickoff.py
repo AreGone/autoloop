@@ -1,12 +1,14 @@
 """Tests of the shared wrapper in a temporary repository laid out like a project (tools/autoloop/core).
 
 Run from a project: python3 -I -m unittest discover -s tools/autoloop/core/tests
-Needs git, bash, python3 and the `timeout` binary; claude is a fake script, Telegram is not configured.
+Needs git, bash, python3 and the `timeout` binary; claude is a fake script, Telegram is not configured,
+and Sprintly is a server on this machine's loopback address that records what it is sent.
 """
 
 from __future__ import annotations
 
 import contextlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -15,11 +17,12 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
 CORE = Path(__file__).resolve().parents[1]
-CORE_FILES = ("kickoff.sh", "telegram.sh", "qa.py", "ci_task.py", "result.py", "progress.py")
+CORE_FILES = ("kickoff.sh", "telegram.sh", "qa.py", "ci_task.py", "result.py", "progress.py", "sprintly.py")
 # The PROGRESS.md of the project this core is checked out in, when there is one.
 REAL_PROGRESS = CORE.parent.parent.parent / "PROGRESS.md"
 
@@ -210,6 +213,53 @@ DEPENDABOT_SHA = "a" * 40
 DEPENDABOT_PR = f"12|{DEPENDABOT_SHA}|MERGEABLE||false|https://example.invalid/pr/12|Bump x from 1 to 2\n"
 
 
+class FakeSprintly:
+    """Sprintly's agent API on a loopback port: records every request, answers as the real one would."""
+
+    def __init__(self, status: int = 200) -> None:
+        self.requests: list[tuple[str, str, str, dict]] = []  # method, path, Authorization, body
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def handle_any(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+                outer.requests.append((self.command, self.path, self.headers.get("Authorization", ""), body))
+                if status != 200:
+                    answer, code = {"error": {"code": "unauthorized", "message": "nope"}}, status
+                elif self.path.endswith("/whoami"):
+                    answer, code = {"project_key": "DEMO", "project_name": "Demo", "agent": "autoloop"}, 200
+                elif self.path.endswith("/heartbeat"):
+                    answer, code = None, 204
+                else:
+                    answer, code = {"workstreams": 2, "created": 1, "updated": 0, "moved": 0, "removed": 0}, 200
+                payload = b"" if answer is None else json.dumps(answer).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_PUT = do_POST = handle_any
+
+            def log_message(self, *args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def env(self) -> dict[str, str]:
+        return {"SPRINTLY_URL": self.url, "SPRINTLY_TOKEN": "sla_test", "SPRINTLY_HEARTBEAT_S": "1"}
+
+    def sent(self, path: str) -> list[dict]:
+        """The bodies sent to the path, in order."""
+        return [body for _, p, _, body in self.requests if p == f"/api/v1/agent/{path}"]
+
+
 def git(repo: Path, *args: str) -> str:
     """Runs git in the repository and returns stdout."""
     return subprocess.run(
@@ -359,6 +409,25 @@ class WrapperTest(unittest.TestCase):
             timeout=60,
             check=False,
         )
+
+    def sprintly(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+        """Runs sprintly.py as the wrapper does; Sprintly is configured only by the env given."""
+        environ = {k: v for k, v in os.environ.items() if not k.startswith(("TELEGRAM_", "SPRINTLY_"))}
+        environ.update(env)
+        return subprocess.run(
+            ["python3", "-I", str(self.loop / "core" / "sprintly.py"), *args],
+            cwd=self.repo,
+            env=environ,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    def fake_sprintly(self, status: int = 200) -> FakeSprintly:
+        server = FakeSprintly(status)
+        self.addCleanup(server.close)
+        return server
 
     def stage(self, progress: str) -> str:
         """The stage kickoff.sh prints for the given PROGRESS.md text."""
@@ -1559,6 +1628,192 @@ exit "$rc"
             ),
             result.stdout,
         )
+
+    # Sprintly
+
+    MIXED = (
+        HEADER
+        + "- [x] T1.1 Schema\n  - design: two tables\n    and an index\n  - acceptance: make test\n  - model: sonnet\n"
+        "  - notes:\n  - verified: ran green 2026-11-02\n"
+        + "- [x] T1.2 Endpoint\n  - verified:\n"
+        + "- [!] T1.3: Tests\n  - notes: the check failed\n  - verified:\n"
+        + "- [~] T1.4 Docs\n  - verified:\n"
+        + "- [ ] T1.5 Release\n  - verified:\n"
+        + LOG
+    )
+
+    def snapshot(self, *args: str) -> dict:
+        result = self.sprintly("snapshot", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_progress_reader_lists_the_tasks_as_json(self):
+        self.write_progress(self.MIXED)
+        out = subprocess.run(
+            ["python3", "-I", str(self.loop / "core" / "progress.py"), str(self.repo / "PROGRESS.md"), "tasks-json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        records = json.loads(out)
+        self.assertEqual(
+            [(r["id"], r["title"], r["mark"]) for r in records][:3],
+            [("T1.1", "Schema", "x"), ("T1.2", "Endpoint", "x"), ("T1.3", "Tests", "!")],
+        )
+        self.assertEqual(records[0]["fields"]["design"], "two tables\nand an index")
+        self.assertEqual(records[0]["fields"]["verified"], "ran green 2026-11-02")
+        self.assertEqual(records[1]["fields"]["verified"], "")
+        # The Log's line that looks like a field belongs to no task.
+        self.assertNotIn("files", records[-1]["fields"])
+
+    def test_snapshot_maps_the_files_to_workstreams_tasks_and_questions(self):
+        self.write_progress(self.MIXED)
+        (self.repo / "QUESTIONS.md").write_text(QUESTIONS_HEADER + OPEN_Q)
+        snap = self.snapshot()
+        self.assertEqual(snap["loop"]["status"], "running")
+        self.assertEqual((snap["loop"]["milestone"], snap["loop"]["stage"]), ("M1", "verify"))
+        self.assertEqual(snap["loop"]["detail"], "T1.2 Endpoint")
+        self.assertEqual(snap["loop"]["branch"], "autoloop/M1")
+        self.assertEqual(len(snap["loop"]["questions"]), 1)
+        self.assertEqual(snap["loop"]["questions"][0]["id"], "Q1")
+        self.assertEqual(
+            snap["loop"]["questions"][0]["text"],
+            "which port does the API listen on?\nContext: two options.\nProposed: 8080.",
+        )
+        first, second = snap["workstreams"]
+        self.assertEqual((first["ref"], first["title"], first["status"]), ("M1", "first", "in_progress"))
+        self.assertEqual((second["ref"], second["status"]), ("M2", "planned"))
+        self.assertNotIn("tasks", second)  # not the loop's to speak of yet: Sprintly leaves its cards alone
+        self.assertEqual(
+            [(t["ref"], t["state"], t.get("reopened", False)) for t in first["tasks"]],
+            [
+                ("M1.T1.1", "done", False),
+                ("M1.T1.2", "verification", False),
+                ("M1.T1.3", "in_progress", True),
+                ("M1.T1.4", "in_progress", False),
+                ("M1.T1.5", "planned", False),
+            ],
+        )
+        self.assertEqual(
+            first["tasks"][0]["description"], "**Design:** two tables\nand an index\n\n**Acceptance:** make test"
+        )
+        self.assertEqual(first["tasks"][0]["model"], "sonnet")
+        self.assertEqual(first["tasks"][0]["verified"], "ran green 2026-11-02")
+        self.assertEqual(first["tasks"][2]["notes"], "the check failed")
+
+    def test_snapshot_follows_the_status_line_and_the_wrapper(self):
+        self.write_progress(BLOCKED_HEADER + TASK + LOG)
+        self.assertEqual(self.snapshot()["loop"]["status"], "blocked")
+        self.write_progress(DONE_HEADER + TASK.replace("[ ]", "[x]").replace("verified:", "verified: ok") + LOG)
+        snap = self.snapshot()
+        self.assertEqual(snap["loop"]["status"], "waiting_merge")
+        self.assertEqual(snap["workstreams"][0]["status"], "verification")
+        snap = self.snapshot("--status", "finished", "--stage", "")
+        self.assertEqual([w["status"] for w in snap["workstreams"]], ["done", "done"])
+        snap = self.snapshot("--status", "sleeping", "--stage", "usage limit", "--pr-url", "javascript:alert(1)")
+        self.assertEqual((snap["loop"]["status"], snap["loop"]["stage"]), ("sleeping", "usage limit"))
+        self.assertNotIn("pr_url", snap["loop"])
+
+    def test_backfill_carries_the_archived_milestones_tasks(self):
+        archive = self.loop / "archive" / "M1"
+        archive.mkdir(parents=True)
+        (archive / "PROGRESS.md").write_text(self.MIXED)
+        self.write_progress(HEADER.replace("M1", "M2") + TASK.replace("T1.1", "T2.1") + LOG)
+        plain = self.snapshot()
+        self.assertEqual([w["status"] for w in plain["workstreams"]], ["done", "in_progress"])
+        self.assertNotIn("tasks", plain["workstreams"][0])
+        filled = self.snapshot("--backfill")
+        old = filled["workstreams"][0]["tasks"]
+        # A finished milestone's [x] tasks are done whatever their verified: line says.
+        self.assertEqual([t["state"] for t in old], ["done", "done", "in_progress", "in_progress", "planned"])
+        self.assertEqual([t["ref"] for t in filled["workstreams"][1]["tasks"]], ["M2.T2.1"])
+
+    def test_sprintly_not_configured_sends_nothing_and_says_nothing(self):
+        for command in ("sync", "heartbeat", "stopped"):
+            result = self.sprintly(command)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""), command)
+        self.assertIn("not configured", self.sprintly("check").stdout)
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("sprintly", result.stdout)
+        self.assertFalse((self.loop / "log" / "sprintly.state").exists())
+
+    def test_sync_heartbeat_and_check_reach_sprintly_with_the_key(self):
+        server = self.fake_sprintly()
+        result = self.sprintly("check", **server.env())
+        self.assertEqual(result.stdout.strip(), "sprintly: the key speaks for DEMO (Demo) as autoloop")
+        result = self.sprintly("sync", "--status", "running", "--stage", "task", **server.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "sprintly: synced M1 as running (1 created)")
+        result = self.sprintly("heartbeat", **server.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [(m, p, a) for m, p, a, _ in server.requests],
+            [
+                ("GET", "/api/v1/agent/whoami", "Bearer sla_test"),
+                ("PUT", "/api/v1/agent/sync", "Bearer sla_test"),
+                ("POST", "/api/v1/agent/heartbeat", "Bearer sla_test"),
+            ],
+        )
+        # The heartbeat repeats what the last sync said.
+        self.assertEqual(
+            server.sent("heartbeat")[0],
+            {"status": "running", "milestone": "M1", "stage": "task", "detail": "T1.1 First"},
+        )
+        # An address that already names the API is taken as it is.
+        self.sprintly("check", **{**server.env(), "SPRINTLY_URL": server.url + "/api/v1/"})
+        self.assertEqual(server.requests[-1][1], "/api/v1/agent/whoami")
+
+    def test_a_refused_key_is_one_line_and_exit_1(self):
+        server = self.fake_sprintly(status=401)
+        result = self.sprintly("sync", **server.env())
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.count("\n"), 1)
+        self.assertIn("sprintly: PUT /sync: HTTP 401", result.stderr)
+
+    def test_loop_reports_each_run_beats_and_says_stopped_at_exit(self):
+        server = self.fake_sprintly()
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="2", **server.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        syncs = server.sent("sync")
+        self.assertEqual(
+            [(s["loop"]["status"], s["loop"]["stage"]) for s in syncs], [("running", "task")] * 2 + [("stopped", "")]
+        )
+        self.assertEqual(syncs[0]["workstreams"][0]["tasks"][0]["ref"], "M1.T1.1")
+        self.assertGreaterEqual(len(server.sent("heartbeat")), 1)
+        self.assertNotIn("failed (ignored)", result.stdout)
+        # Nothing of the reporter is left running or holding the loop's output.
+        self.assertEqual(json.loads((self.loop / "log" / "sprintly.state").read_text())["status"], "stopped")
+
+    def test_blocked_loop_tells_sprintly_and_the_questions_go_with_it(self):
+        server = self.fake_sprintly()
+        self.write_progress(BLOCKED_HEADER + TASK + LOG)
+        (self.repo / "QUESTIONS.md").write_text(QUESTIONS_HEADER + PASSED_Q)
+        git(self.repo, "commit", "-qam", "blocked")
+        result = self.run_loop(FAKE_OK, ANSWER_WAIT_S="1", **server.env())
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        first = server.sent("sync")[0]["loop"]
+        self.assertEqual(
+            (first["status"], first["stage"], [q["id"] for q in first["questions"]]), ("blocked", "questions", ["Q1"])
+        )
+        self.assertEqual(server.sent("sync")[-1]["loop"]["status"], "stopped")
+
+    def test_sprintly_down_never_stops_the_loop(self):
+        server = self.fake_sprintly()
+        env = server.env()
+        server.close()
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="1", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 1)
+        self.assertIn("sprintly: sync failed (ignored)", result.stdout)
+        self.assertIn("sprintly: PUT /sync:", self.read("tools/autoloop/log/kickoff.log"))
+
+    def test_dry_run_reports_nothing(self):
+        server = self.fake_sprintly()
+        result = self.run_loop(None, "--dry-run", **server.env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(server.requests, [])
 
 
 if __name__ == "__main__":
