@@ -24,15 +24,26 @@ kickoff.sh loop
   │                             questions go to Telegram (qa.py); the loop waits for "Q<n> <answer>"
   │                             replies, records them, sets RUNNING, continues; exit 2 only without
   │                             Telegram or after ANSWER_WAIT_S. Answers and passes: log/judge.log
+  │   ANSWER_MODE=provisional -> a question the judge marks "Judge: proceed as proposed: ..." is answered
+  │                             with its own proposal, provisionally, and the loop goes on; the owner is
+  │                             told and confirms ("Q<n> ok") or overrules ("Q<n> <answer>") whenever:
+  │                             the chat is read before every run. An overruling adds a task that changes
+  │                             what was built on the proposal and reopens a milestone that was done
   ├── STATUS MILESTONE_DONE  -> archive PROGRESS.md, QUESTIONS.md, the pull request body and the
   │                             acceptance result under archive/<milestone>/ (+ a HISTORY.md line,
   │                             wrapped at 80 columns),
   │                             push the branch, open the pull request (gh), Telegram the URL, watch
   │                             its checks: a red check reopens the milestone (below); green waits
-  │                             for the merge, tags it milestone/<id>, then starts the next milestone of
+  │                             for the merge (MILESTONE_MERGE=squash, merge or rebase: the loop merges
+  │                             it itself), tags it milestone/<id>, then starts the next milestone of
   │                             MILESTONES.md on autoloop/<next> from the merged base branch with fresh
   │                             PROGRESS.md and QUESTIONS.md; exit 0 after the last one
-  │   red check on the PR     -> the failed job log is saved under log/ci-<milestone>-<sha>.log, a task
+  │   LOCAL_GATE_BEFORE_PR=1  -> LOCAL_GATE runs on the finished milestone before the pull request is
+  │                             opened, once per state of the code; red reopens the milestone like a
+  │                             red check, without the round trip through CI
+  │   red check on the PR     -> the failed job log is saved under log/ci-<milestone>-<sha>.log once the
+  │                             run has ended (waited for up to CI_LOG_WAIT_S; after that the failed
+  │                             job's own log is saved, which GitHub has before the run ends), a task
   │                             "Make CI green" (ci_task.py) is added with the first error lines and
   │                             an acceptance that re-runs the failed make targets, STATUS
   │                             RUNNING, Telegram; task and verify runs handle it, the planning run
@@ -51,6 +62,9 @@ kickoff.sh loop
   ├── [!] or [ ] or [~] task -> task run    (TASK_MODEL or the task's model: line, prompts/task.md)
   └── all verified           -> plan run runs the milestone acceptance
 usage limit  -> sleep until reset (or default, doubling); exit 4 when longer than LIMIT_NOTIFY_HOURS
+iteration cap -> after MAX_ITERATIONS stages the wrapper exits 0: STATUS RUNNING becomes STOPPED with a Log
+                line (committed, Telegram), so PROGRESS.md and the hourly report show the loop is down; the
+                next start sets RUNNING and continues. BLOCKED and MILESTONE_DONE are left as they are
 no progress  -> after NO_PROGRESS_LIMIT runs without a commit: STATUS BLOCKED with a question that names
                 the last result file and quotes what that run said (RUN_REASON_CHARS, 700); the
                 Telegram message carries the same quote; the judge reads it first, then the owner;
@@ -64,14 +78,21 @@ Dependabot   -> its pull requests on the base branch are looked at before every 
                 by default; report only tells the owner) and the base branch merged into the milestone branch,
                 pushed when the milestone's pull request is open; a red one goes to the judge once per head
                 commit (DEPENDABOT_TRIAGE=judge, prompts/dependabot.md): flaky has its failed jobs run again
-                once, broken or unclear is told to the owner with the judge's reason, and it is never merged
-                while red; one the merge failed on and a base branch that conflicts are told to the owner
+                once, broken or unclear is told to the owner with the judge's reason or, with
+                DEPENDABOT_RED=task, becomes the first open task of the milestone (the run finds the cause
+                and makes the update pass on the milestone branch), and it is never merged while red; one the merge failed on and a base branch that conflicts are told to the owner
                 once and left; one still being checked waits
+base branch  -> fetched before every run, on every poll while a milestone's pull request waits and every
+                MERGE_POLL_S while the loop waits for an answer: when it moved (a push, a pull request
+                merged by hand) it is merged into the milestone branch, pushed when the milestone's pull
+                request is open, so the runs and the staging carry everything on it; uncommitted work of
+                a run postpones the merge to the next pass; a conflict is told once and left
 staging      -> with STAGING_UP: the project's services run next to the loop on free ports, one per name in
                 STAGING_SERVICES (STAGING_PORT_<NAME>, the first free at or above STAGING_PORT_BASE, kept in
                 log/staging.ports), started with the loop and brought up to date after every commit; the
                 owner gets the URLs once and hears when a service stops answering or STAGING_UP fails;
-                STAGING_DOWN runs when the loop exits
+                STAGING_DOWN runs when the loop exits (not with STAGING_KEEP=1); STAGING_CHECK runs after each STAGING_UP and is
+                let finish before the next one
 telegram.sh status (the hourly timer) reads PROGRESS.md, git log, log/judge.log since the last report, gh and
                 log/staging.ports
 ```
@@ -88,7 +109,7 @@ telegram.sh status (the hourly timer) reads PROGRESS.md, git log, log/judge.log 
   prompts/plan.md, task.md, verify.md   the project's master prompts (judge.md and dependabot.md optional; core's are the default)
   autoloop.env.example  the settings the project changes; autoloop.env (git-ignored) holds the real values
   log/                  git-ignored: one JSON result per run, kickoff.log, judge.log, the CI logs, evidence,
-                        the staging's log and ports
+                        the staging's log and ports, the agent tools' shims, graph and log
   archive/<milestone>/  committed: each finished milestone's PROGRESS.md, QUESTIONS.md, pull request body, acceptance
 ```
 
@@ -160,8 +181,16 @@ request's facts to `prompts/dependabot.md`; the run changes nothing and ends
 with a `VERDICT:` line (`flaky`, `break` or `unsure`) and a `REASON:` line,
 which the wrapper reads from the run's result file. `flaky` has the failed
 jobs run again once (`gh run rerun --failed`): green is then merged like any
-other, red again is told to the owner. `break` and `unsure` are told to the
-owner with the reason, as is a run that names no verdict. The judge never
+other, red again is left. `break`, `unsure` and a run that names no verdict
+leave it too. What is left is told to the owner with the reason
+(`DEPENDABOT_RED=report`, the default) or made a task of the current
+milestone (`DEPENDABOT_RED=task`, written by `add_task.py` and placed before
+the first open task): its brief names the saved log and diff and the judge's
+reason, and has the run find the cause, write the update on the milestone
+branch and change what it needs to pass, so the update reaches the base
+branch with the milestone and Dependabot closes its pull request. One task
+per pull request; while the milestone is `MILESTONE_DONE` the task waits for
+the next one. The judge never
 merges, fixes or closes anything, and the log and the diff, which come from
 outside the repository, can move it to nothing more than that one re-run.
 Checks GitHub refused to start for billing are told to the owner without a
@@ -176,6 +205,43 @@ can list them, the commits since the last report, the judge's answers
 and passes since the last report, and the staging's services with whether
 each answers when the loop has one; `log/status.last` remembers when the
 last one went out.
+
+## Waiting less
+
+Four settings take the owner out of the loop's path; each is off by default.
+
+`ANSWER_MODE=provisional`: the judge prompt gains
+`prompts/judge-provisional.md`. For a question it passes to the owner the
+judge also decides whether going ahead on the question's own `Proposed:`
+line is cheap to undo (it stays inside the repository, contradicts no rule
+or fixed fact, needs nothing only the owner has, weakens no test or gate),
+and marks it `Judge: proceed as proposed: <why>`. The wrapper then records
+`Answer: Proceed as proposed: ... (provisional, <date>)` and a DECISIONS.md
+row ending in `(provisional)`, tells the owner, and the loop runs on. A
+question the judge marks `cannot answer` blocks as before. The owner's
+reply is read before every run and on every poll of a waiting pull request:
+`Q<n> ok` (or the button) confirms, any other `Q<n> <answer>` overrules: the
+answer and the row are replaced and a task, placed before the first open
+one and run on the planning model, reads the commits since the provisional
+answer and changes what follows the proposal; a milestone that was done is
+reopened for it. Provisional answers nobody confirmed are listed in the
+hourly report and kept in the next milestone's `QUESTIONS.md`, so a late
+reply still finds them.
+
+Every question sent to the chat carries an "Accept proposed" button when it
+has a `Proposed:` line; one tap answers it.
+
+`MILESTONE_MERGE=squash` (or `merge`, `rebase`): the loop merges the
+milestone's pull request itself once the checks of its head are green (or
+the local gate, when GitHub refused CI), and starts the next milestone. A
+merge GitHub refuses (a required review, a forbidden method) is told once
+and waited for. A red check never merges.
+
+`LOCAL_GATE_BEFORE_PR=1`: `LOCAL_GATE` runs on the finished milestone before
+the pull request is opened. Red reopens the milestone with the same fix
+task a red check gets; green is remembered for that state of the code.
+
+`DEPENDABOT_RED=task`: see "Models and runs" above.
 
 ## The staging: the services while the loop runs
 
@@ -217,7 +283,32 @@ reached from elsewhere, and who may reach the host is yours to decide.
 when the loop exits and before the first `STAGING_UP` of a start, so that
 the services of an earlier loop are gone and their ports free. Without it,
 detached services outlive the loop and the next start brings them up to
-date. The runs see `STAGING_PORT_<NAME>` and `STAGING_HOST` too, so a verify
+date. `STAGING_KEEP=1` keeps `STAGING_DOWN` for the start only: when the loop
+exits (a finished milestone list, a block nobody answered, a stop of the
+service) the detached services stay up on the last commit staged, and the
+next start takes them down and brings them up to date.
+
+The staging shows the milestone branch, and the milestone branch carries
+the base branch: whenever the base branch moves, the loop merges it in at
+its next pass ("base branch" in the table above) and the staging follows
+that merge like any other commit. A base branch that conflicts with the
+milestone is told to you once; until you merge it by hand the staging shows
+the milestone without it.
+
+`STAGING_CHECK`, when set, is a command run against the staging (an
+end-to-end test, a smoke script) after each `STAGING_UP` that brought it up:
+in the background, from the repository root, with the same ports and its
+output in `log/staging.log`. It starts once `STAGING_UP` has returned and
+every service answers, so a rebuild whose old containers still answer is
+not checked early; for a `STAGING_UP` that keeps running it starts after
+`STAGING_READY_S`. The next `STAGING_UP` waits up to `STAGING_CHECK_S`
+seconds (900) for it to finish instead of stopping it, and stops it only
+past that; its result (`staging check at <sha> passed` or `failed (exit
+<n>)`) is a line in `kickoff.log`. A check chained onto `STAGING_UP` with
+`&&` is part of the service and is stopped by the next commit's refresh;
+put it here instead.
+
+The runs see `STAGING_PORT_<NAME>` and `STAGING_HOST` too, so a verify
 prompt can send the verifier to `http://127.0.0.1:$STAGING_PORT_WEB` (the
 guard lets loopback through); a dev server with hot reload shows the
 implementer's edits before they are committed. `--dry-run` starts nothing.
@@ -249,6 +340,48 @@ python3 -I tools/autoloop/core/sprintly.py backfill   # once: the tasks of the m
 ```
 
 `python3 -I tools/autoloop/core/sprintly.py snapshot` prints what a sync would send without sending it.
+
+## Agent tools: guides and a code graph for every run
+
+`AGENT_TOOLS` in `autoloop.env` names aids that every run (plan, task,
+verify, judge) can call from its shell; empty, the default, means none.
+
+| Name | What a run gets | From |
+|---|---|---|
+| `web-guidance` | `modern-web-guidance search "<words>"` and `retrieve "<id>"`: the web platform guides (HTML, CSS, client-side JavaScript, accessibility, performance), searched on this machine | [GoogleChrome/modern-web-guidance-src](https://github.com/GoogleChrome/modern-web-guidance-src), npm `modern-web-guidance`, Apache-2.0 (guides CC-BY-4.0) |
+| `graphify` | `graphify query`, `explain`, `path`, `affected`, `god-nodes`: a graph of the repository's code (files, classes, functions, imports, calls) | [Graphify-Labs/graphify](https://github.com/Graphify-Labs/graphify), PyPI `graphifyy` with its `sql` extra, Apache-2.0 and MIT |
+
+When the loop starts, each named tool is installed once under
+`AGENT_TOOLS_DIR` (default `~/.cache/autoloop/agent-tools`, shared by the
+loops of one host) at the version `WEB_GUIDANCE_VERSION` or
+`GRAPHIFY_VERSION` pins (the core's defaults are releases that were at
+least 14 days old when they were set); a new version is a new directory. The guides need
+`npm` and Node.js 22 or newer on the PATH, graphify needs `python3` with
+`venv`. Each run then gets, on top of the project's prompt and permissions:
+the shims in `log/agent-tools/bin` first on its PATH, the permission to
+call them (`--allowedTools`), and a paragraph that tells it to ask them
+first (`--append-system-prompt`): the graph before the first search for
+where something is and before a change to a function, class or module; the
+guides before a screen is written, planned or verified, with the guide ids
+named in the run's result, and the project's documents overruling a guide.
+Every call through a shim leaves a line in `log/agent-tools-calls.log`, so
+whether the runs use the tools can be read there. The code graph is brought up to date with the
+working tree before every run (tree-sitter only, no model and no network;
+unchanged files come from its cache, so it takes seconds) and lives in
+`log/agent-tools/graph`.
+
+Neither tool's own installer runs, and the shims pass only the commands
+that read, so the project gets no `CLAUDE.md` section, no hook, no skill
+directory and no `graphify-out/`; nothing is committed and no project file
+changes. The guides' usage telemetry is off (`DISABLE_TELEMETRY=1` in the
+shim), and no search leaves the machine. A tool that cannot be installed is
+told to the owner once and left out; an update of the graph that fails (graphify
+does not replace a graph by a smaller one, as after removed code) is
+followed by one build from nothing, and a graph that still cannot be built,
+or not within `AGENT_GRAPH_TIMEOUT_S`, leaves graphify out of that run; the loop goes on
+either way, and `log/agent-tools.log` has the output. The guard hook reads
+a query like any command: one that names `curl` or `ssh` as a word is
+blocked as a network command, and the run words it differently.
 
 ## Setting up on a new machine or account
 
@@ -284,7 +417,7 @@ tools/autoloop/core/service/install.sh install
    the installer refuses a name whose unit already belongs to another
    checkout. The loop restarts on a crash after ten minutes, but not after
    the exits that need a human (milestone done, blocked without an answer
-   path, setup error, usage cap): start it again with
+   path, setup error, usage cap, iteration cap): start it again with
    `systemctl start <name>` once you have acted. Follow it with
    `journalctl -u <name> -f` and `tools/autoloop/log/kickoff.log`.
    `install.sh disable` stops both units and keeps them; `install.sh
@@ -310,14 +443,16 @@ defined.
 | File | Role |
 |---|---|
 | `kickoff.sh` | the loop: settings, stage choice, invocation, the judge, usage-limit wait, no-progress guard, branch; sources `lib/` |
-| `lib/milestone.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh` | the milestone's files and pull request; the checks of the pull request and the fix task; Dependabot's pull requests; the staging |
+| `lib/milestone.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh`, `lib/agent_tools.sh` | the milestone's files and pull request; the checks of the pull request and the fix task; Dependabot's pull requests; the staging; the agent tools |
 | `telegram.sh` | `send <text>`, `status`, `status-text`, `photo`, `video`, `file`; silent no-op without a token |
-| `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping |
+| `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping, `provisional`, `poll` and `carry` for provisional answers |
+| `add_task.py` | writes a task of the wrapper's own into PROGRESS.md: a red Dependabot pull request, an overruled provisional answer |
 | `ci_task.py` | writes the "Make CI green" task into PROGRESS.md when a pull request check fails; its acceptance is `CI_FIX_ACCEPTANCE` and then the innermost failed make target of each failed job |
 | `progress.py` | reads PROGRESS.md for the wrapper and the status report: a header field, the task counts, the next stage, a task field outside a task, the next task's model |
 | `sprintly.py` | reports the loop to Sprintly, one way: `sync` (the roadmap, the current milestone's tasks, the open questions, the loop's status), `heartbeat` and `beat` (still running), `stopped`, `backfill` (the archived milestones' tasks, once), `check` and `snapshot` (print, send nothing); does nothing without `SPRINTLY_URL` and `SPRINTLY_TOKEN` |
 | `result.py` | reads a run's JSON result file for the wrapper: its text, the one-line reason, the outcome (ok, usage limit with the reset time, not logged in, error) and a triage run's verdict |
 | `prompts/judge.md` | the judge's prompt; a project's `prompts/judge.md` replaces it |
+| `prompts/judge-provisional.md` | appended to the judge's prompt with `ANSWER_MODE=provisional`; a project's file of that name replaces it |
 | `prompts/dependabot.md` | the judge's prompt for a red pull request of Dependabot; a project's `prompts/dependabot.md` replaces it |
 | `hooks/guard.sh` | PreToolUse guard for Bash; sources the project's `hooks/rules.sh` |
 | `autoloop.env.example` | every setting with its default |
@@ -327,19 +462,26 @@ defined.
 
 ## What the human does
 
-Answer the questions the judge passed on, in the chat, as `Q1 <answer>`;
+Answer the questions the judge passed on, in the chat, as `Q1 <answer>` or
+with the "Accept proposed" button;
 the wrapper records them and resumes (answering in the files by hand still
 works, with a restart). Read the judge's answers in the hourly report or in
 `QUESTIONS.md` and overrule one by editing its `Answer:` line and the
 DECISIONS.md row. Review and merge each milestone's pull request on GitHub:
-the loop opens it when the milestone is done, watches its checks (a red
+the loop opens it when the milestone is done, watches its checks (a
+cancelled check that another run of the same commit replaced, as a workflow
+with one concurrency group per branch produces, is not counted; a red
 check means the milestone is not done: the loop reopens it with a fix task
 and pushes again; it never asks for a merge while CI is red) and waits for
 the merge, then starts the next milestone by itself; closing the pull
-request unmerged stops the loop. Dependabot's pull requests are the loop's
+request unmerged stops the loop. With the settings of "Waiting less" the
+loop merges a green milestone itself and goes ahead on the proposals the
+judge calls cheap to undo: what is left to the human is to confirm or
+overrule those, and to answer the questions the judge holds back. Dependabot's pull requests are the loop's
 too: one whose checks are green is merged for you (`DEPENDABOT_MERGE`,
 squash by default; `report` leaves the merge to you, `ignore` leaves them
-all alone) and the base branch is merged into the milestone branch; one
+all alone) and the base branch is merged into the milestone branch, as it
+is after anything else that lands on it; one
 whose check is red goes to the judge first, which has a flaky check run
 again once and tells you, with its reason, about an update that breaks the
 build or that it cannot call; that one, one the loop could not merge (a

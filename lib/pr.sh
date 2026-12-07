@@ -106,6 +106,60 @@ merge_base_branch() {
 }
 
 #######################################
+# The checks of a commit without the cancelled ones of a run another run replaced: a workflow with
+# one concurrency group per branch cancels the push run when the pull request's run of the same
+# commit starts, and those cancelled checks say nothing about the code. A cancelled check is left
+# out when a check of another run (the run id in its link) passed, failed or is pending; the jobs
+# of the replacing run that wait for an earlier job are not listed yet, so names are not compared.
+# Cancelled checks with no other run stay: somebody stopped the run, and it is told.
+# Arguments:
+#   The check lines from gh, "<bucket> <name> <link>".
+#######################################
+live_checks() {
+  awk '
+    { run = ""; if (match($NF, /runs\/[0-9]+/)) run = substr($NF, RSTART, RLENGTH)
+      line[NR] = $0; bucket[NR] = $1; runs[NR] = run
+      if ($1 == "pass" || $1 == "fail" || $1 == "pending") live[run] = 1 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        other = 0
+        for (r in live) if (r != runs[i]) other = 1
+        if (!(bucket[i] == "cancel" && other)) print line[i]
+      }
+    }
+  ' <<< "$1"
+}
+
+#######################################
+# Keep the milestone branch on top of the base branch: when the base branch moved by something the
+# loop did not merge itself (a push, a pull request merged by hand) it is merged in, so the runs,
+# the staging and the milestone's pull request always carry everything on it. Called between runs,
+# on every poll of a waiting pull request and while the loop waits for an answer. Uncommitted work
+# of a run postpones the merge to the next clean pass; a base branch that conflicts is told once
+# per commit of it and left to the owner. Without the remote there is nothing to follow.
+# Globals:
+#   base_left: the base branch commit that did not merge. base_waits: the one postponed.
+#######################################
+follow_base_branch() {
+  local base what
+  git remote get-url "${GIT_REMOTE}" >/dev/null 2>&1 || return 0
+  git fetch -q "${GIT_REMOTE}" "${BASE_BRANCH}" >> "${RUN_LOG}" 2>&1 || return 0
+  base="$(git rev-parse -q --verify "${GIT_REMOTE}/${BASE_BRANCH}^{commit}" 2>/dev/null)" || return 0
+  if git merge-base --is-ancestor "${base}" HEAD || [[ "${base}" == "${base_left:-}" ]]; then
+    return 0
+  fi
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    if [[ "${base}" != "${base_waits:-}" ]]; then
+      base_waits="${base}"
+      log "${BASE_BRANCH} moved to ${base:0:7}; merged in once the uncommitted changes are committed or reverted"
+    fi
+    return 0
+  fi
+  what="$(git log -1 --format=%s "${base}" | cut -c1-80)"
+  merge_base_branch "${what} (${base:0:7})" || base_left="${base}"
+}
+
+#######################################
 # The local stand-in for CI: runs LOCAL_GATE from the repository root, its output saved under log/.
 # Outputs:
 #   The log file.
@@ -121,8 +175,64 @@ run_local_gate() {
 }
 
 #######################################
+# Merge the milestone's green pull request with the MILESTONE_MERGE method, only while its head is the
+# commit whose checks were read. A merge GitHub refuses is told and left to the owner.
+# Arguments:
+#   The branch, the head commit that is green.
+# Returns:
+#   0 merged, 1 not merged (MILESTONE_MERGE=wait, or the merge failed).
+#######################################
+merge_milestone_pr() {
+  local branch="$1" head="$2" milestone waiting=""
+  [[ "${MILESTONE_MERGE:-wait}" != "wait" ]] || return 1
+  milestone="$(progress_field MILESTONE)"
+  if declare -F poll_answers >/dev/null; then
+    waiting="$(python3 -I "${HERE}/qa.py" list --ids --provisional 2>/dev/null || true)"
+  fi
+  if gh pr merge "${branch}" "--${MILESTONE_MERGE}" --match-head-commit "${head}" >> "${RUN_LOG}" 2>&1; then
+    log "merged the pull request of ${milestone} at ${head:0:7} (${MILESTONE_MERGE}): its checks were green"
+    notify "autoloop: the pull request for ${milestone} is green and merged (${MILESTONE_MERGE}).${waiting:+ Provisional answers you have not confirmed go with the loop into the next milestone: Q${waiting// /, Q}.}"
+    return 0
+  fi
+  log "gh pr merge failed on the pull request of ${milestone} at ${head:0:7}; waiting for the merge"
+  notify "autoloop: CI is green on the pull request for ${milestone} but the loop could not merge it (a required review, the merge method, or a new commit; see kickoff.log). The merge is yours."
+  return 1
+}
+
+#######################################
+# The local gate before the milestone's pull request (LOCAL_GATE_BEFORE_PR=1): LOCAL_GATE runs on the
+# finished milestone's head, so that what would fail in CI fails here first. The head it passed on is
+# kept in log/local-gate-green; a head that differs from it only by the milestone's archive and
+# HISTORY.md (the commit the loop adds before the pull request) is not run again.
+# Globals:
+#   pr_failing: on a red gate, "fail local-gate <the gate's log>", as wait_for_pr reports it.
+# Returns:
+#   0 green, 1 red.
+#######################################
+# shellcheck disable=SC2034
+gate_before_pr() {
+  local head green gate_log seen="${LOG_DIR}/local-gate-green"
+  head="$(git rev-parse HEAD)"
+  green="$(cat "${seen}" 2>/dev/null || true)"
+  if [[ -n "${green}" ]] && git cat-file -e "${green}^{commit}" 2>/dev/null \
+    && git merge-base --is-ancestor "${green}" "${head}" \
+    && git diff --quiet "${green}" "${head}" -- . ":(exclude)${AUTOLOOP_REL}/archive" ':(exclude)HISTORY.md' ':(exclude)PROGRESS.md'; then
+    return 0
+  fi
+  log "running the local gate on ${head:0:7} before the pull request: ${LOCAL_GATE}"
+  if gate_log="$(run_local_gate)"; then
+    echo "${head}" > "${seen}"
+    log "local gate green on ${head:0:7} (${gate_log})"
+    return 0
+  fi
+  pr_failing="fail local-gate ${gate_log}"
+  return 1
+}
+
+#######################################
 # Block until the branch's pull request is merged, closed, or a check fails on its head commit.
-# Checks are read with gh (buckets pass, fail, pending, skipping, cancel) and only when the pull
+# Checks are read with gh (buckets pass, fail, pending, skipping, cancel; a cancelled check of a run
+# that another run replaced is left out, see live_checks) and only when the pull
 # request's head is the local HEAD, so a stale rollup from the previous push is never judged.
 # The head is read again on every pass: a commit pushed after the checks went green (a merge of
 # the base branch, a fix pushed by hand) is judged like the loop's own push. When the pull
@@ -131,18 +241,23 @@ run_local_gate() {
 # A pull request without any check is only waited on for the merge. When every failing check is a
 # job GitHub refused to start for billing, CI is not relied on: LOCAL_GATE runs once on that head,
 # green waits for the merge, red is reported as the check "local-gate" whose link is the gate's log.
-# Dependabot's pull requests are looked at on every poll; when a merge of the base branch moved
-# the head, the branch is pushed and its checks are watched from the start again. The staging
+# Dependabot's pull requests are looked at on every poll and the base branch is followed; when a
+# merge of the base branch moved the head, the branch is pushed and its checks are watched from the start again. The staging
 # follows the head too.
+# With MILESTONE_MERGE set to a method the loop merges the pull request itself once its head is green
+# (the checks, or the local gate when CI was refused), once per head; a merge GitHub refuses (a required
+# review, a forbidden method) is told once and the merge is waited for. With ANSWER_MODE=provisional the
+# chat is read on every pass: an owner who overrules a provisional answer reopens the milestone.
 # Globals:
 #   pr_failing: on a failed check, one line per failing check, "<bucket> <name> <link>".
 # Returns:
-#   0 merged, 1 closed unmerged, 2 a check failed or was cancelled, 3 withdrawn to consider annotations.
+#   0 merged, 1 closed unmerged, 2 a check failed or was cancelled, 3 withdrawn to consider annotations,
+#   4 reopened by an overruled provisional answer.
 #######################################
 # pr_failing is read by kickoff.sh after the call.
 # shellcheck disable=SC2034
 wait_for_pr() {
-  local branch head judged="" state pr_head checks failing green_told=0 empty_polls=0 local_green=""
+  local branch head judged="" state pr_head checks failing green_told=0 empty_polls=0 local_green="" merge_tried=""
   pr_failing=""
   branch="$(git rev-parse --abbrev-ref HEAD)"
   while true; do
@@ -151,8 +266,15 @@ wait_for_pr() {
       MERGED) return 0 ;;
       CLOSED) return 1 ;;
     esac
+    if declare -F poll_answers >/dev/null; then
+      poll_answers
+      if [[ "$(progress_field STATUS)" != "MILESTONE_DONE" ]]; then
+        return 4
+      fi
+    fi
     head="$(git rev-parse HEAD)"
     check_dependabot_prs
+    follow_base_branch
     if [[ "$(git rev-parse HEAD)" != "${head}" ]]; then
       # The base branch was merged in: the new head is judged afresh on the next pass.
       head="$(git rev-parse HEAD)"
@@ -181,6 +303,7 @@ wait_for_pr() {
     if [[ "${pr_head}" == "${head}" ]]; then
       # gh exits 1 on a failing check and 8 on a pending one; the output is what matters here.
       checks="$(gh pr checks "${branch}" --json name,bucket,link --jq '.[] | "\(.bucket) \(.name) \(.link)"' 2>/dev/null || true)"
+      checks="$(live_checks "${checks}")"
     fi
     failing="$(grep -E '^(fail|cancel) ' <<< "${checks}" || true)"
     if [[ -n "${failing}" ]] && billing_refused "${failing}"; then
@@ -192,6 +315,10 @@ wait_for_pr() {
           local_green="${head}"
           log "local gate green on ${branch} at ${head} (${gate_log}); waiting for the merge"
           notify "autoloop: GitHub did not start CI on the pull request for $(progress_field MILESTONE) (billing or spending limit); the local gate is green on ${head:0:7} instead. Waiting for the merge."
+          if [[ "${merge_tried}" != "${head}" ]]; then
+            merge_tried="${head}"
+            ! merge_milestone_pr "${branch}" "${head}" || continue
+          fi
         else
           pr_failing="fail local-gate ${gate_log}"
           return 2
@@ -224,23 +351,65 @@ wait_for_pr() {
       fi
       green_told=1
       log "checks green on ${branch} at ${head}; waiting for the merge"
-      notify "autoloop: CI is green on the pull request for $(progress_field MILESTONE); waiting for the merge."
+      if [[ "${MILESTONE_MERGE:-wait}" == "wait" ]]; then
+        notify "autoloop: CI is green on the pull request for $(progress_field MILESTONE); waiting for the merge."
+      fi
+    fi
+    if [[ "${merge_tried}" != "${head}" ]]; then
+      merge_tried="${head}"
+      ! merge_milestone_pr "${branch}" "${head}" || continue
     fi
     sleep "${MERGE_POLL_S}"
   done
 }
 
 #######################################
+# The log of a failed job. A check is red as soon as its job is, but gh hands out a run's log only
+# once every job of the run has ended ("run <id> is still in progress; logs will be available when
+# it is complete"). So the run is waited for, polled every CHECK_POLL_S for up to CI_LOG_WAIT_S;
+# when it still runs after that, or gh gives no log, the job's own log is read from the API, which
+# has it from the moment that job ended.
+# Arguments:
+#   The run id, the job id (may be empty: then only the run's log is tried).
+# Outputs:
+#   The log on stdout; one line saying that none could be read when both ways fail.
+#######################################
+failed_job_log() {
+  local run_id="$1" job_id="${2:-}" waited=0 status="" text=""
+  while :; do
+    status="$(gh run view "${run_id}" --json status --jq .status 2>/dev/null || true)"
+    if [[ "${status}" == "completed" ]] || (( waited >= CI_LOG_WAIT_S )); then
+      break
+    fi
+    if (( waited == 0 )); then
+      log "run ${run_id} is still going; waiting up to ${CI_LOG_WAIT_S} s for it to end before its log is saved" >&2
+    fi
+    sleep "${CHECK_POLL_S}"
+    waited=$(( waited + CHECK_POLL_S ))
+  done
+  if [[ "${status}" == "completed" ]]; then
+    text="$(gh run view "${run_id}" --log-failed 2>&1 || true)"
+  fi
+  if [[ -z "${text}" || "${text}" == *"is still in progress"* ]] && [[ -n "${job_id}" ]]; then
+    text="$(gh api "repos/{owner}/{repo}/actions/jobs/${job_id}/logs" 2>/dev/null || true)"
+  fi
+  if [[ -z "${text}" || "${text}" == *"is still in progress"* ]]; then
+    text="(no log could be read for run ${run_id}${job_id:+, job ${job_id}}; read it from the link above)"
+  fi
+  printf '%s\n' "${text}"
+}
+
+#######################################
 # A check failed on the milestone's pull request, so the milestone is not done: save the failed
-# job logs under log/, add a task that makes CI green (the implementer and the verifier handle it
-# like any task; the next planning run re-runs the acceptance), set STATUS RUNNING, commit
-# PROGRESS.md and notify. After CI_REOPEN_LIMIT such tasks in one milestone the loop blocks with
+# job logs under log/ (failed_job_log: once the run has ended, or the job's own log), add a task
+# that makes CI green (the implementer and the verifier handle it like any task; the next planning
+# run re-runs the acceptance), set STATUS RUNNING, commit PROGRESS.md and notify. After CI_REOPEN_LIMIT such tasks in one milestone the loop blocks with
 # a question instead.
 # Arguments:
 #   The failing check lines from wait_for_pr.
 #######################################
 reopen_for_ci() {
-  local failing="$1" milestone branch sha pr_url logfile run_id count task_id names
+  local failing="$1" milestone branch sha pr_url logfile run_id job_id count task_id names
   milestone="$(progress_field MILESTONE)"
   branch="$(git rev-parse --abbrev-ref HEAD)"
   sha="$(git rev-parse --short HEAD)"
@@ -249,12 +418,14 @@ reopen_for_ci() {
   logfile="${LOG_DIR}/ci-${milestone}-${sha}.log"
   : > "${logfile}"
   while read -r _bucket _name link; do
-    run_id="$(grep -oE 'runs/[0-9]+' <<< "${link}" | head -1 | cut -d/ -f2)"
+    # The local gate's link is a file and names no run: the empty match must not end the loop (pipefail).
+    run_id="$(grep -oE 'runs/[0-9]+' <<< "${link}" | head -1 | cut -d/ -f2 || true)"
     if [[ -f "${link}" ]]; then
       # The local gate's own log (CI refused for billing).
       cat "${link}" >> "${logfile}"
     elif [[ -n "${run_id}" ]]; then
-      { echo "# ${link}"; gh run view "${run_id}" --log-failed 2>&1 || true; } >> "${logfile}"
+      job_id="$(grep -oE 'job/[0-9]+' <<< "${link}" | head -1 | cut -d/ -f2 || true)"
+      { echo "# ${link}"; failed_job_log "${run_id}" "${job_id}"; } >> "${logfile}"
     fi
   done <<< "${failing}"
 

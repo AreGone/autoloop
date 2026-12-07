@@ -22,7 +22,8 @@ milestone sent without tasks keeps the cards it has.
 
 What is sent, from the files:
   loop.status      --status when given; else from STATUS in PROGRESS.md: RUNNING running, BLOCKED blocked,
-                   MILESTONE_DONE waiting_merge. kickoff.sh names the others (sleeping, stopped, finished).
+                   MILESTONE_DONE waiting_merge, STOPPED stopped (the iteration cap). kickoff.sh names the
+                   others (sleeping, finished).
   loop.questions   the open questions of QUESTIONS.md
   workstreams      "## M<n>: title" headings of MILESTONES.md, in order: before the current one done, the
                    current one in_progress (verification once STATUS is MILESTONE_DONE), after it planned
@@ -61,7 +62,7 @@ REPO = qa.REPO
 STATE_FILE = qa.LOG_DIR / "sprintly.state"
 ARCHIVE = AUTOLOOP_DIR / "archive"
 LOOP_STATUSES = ("running", "blocked", "waiting_merge", "sleeping", "stopped", "finished")
-FROM_PROGRESS = {"RUNNING": "running", "BLOCKED": "blocked", "MILESTONE_DONE": "waiting_merge"}
+FROM_PROGRESS = {"RUNNING": "running", "BLOCKED": "blocked", "MILESTONE_DONE": "waiting_merge", "STOPPED": "stopped"}
 MILESTONE_RE = re.compile(r"^## (M[0-9]+):\s*(.*)$")
 TIMEOUT_S = 20
 HEARTBEAT_S = 60

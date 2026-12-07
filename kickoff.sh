@@ -4,10 +4,13 @@
 # PROGRESS.md as the state the runs share and git commits as checkpoints.
 # A blocked loop first asks the judge run (a strong model) to answer the open
 # questions from the project's documents; what it cannot answer goes to the
-# owner over Telegram. Dependabot's pull requests on the base branch are looked
+# owner over Telegram. With ANSWER_MODE=provisional the loop does not wait on a question the judge
+# calls safe to go ahead on: it takes the question's own proposal as a provisional answer, which the
+# owner confirms or overrules later. Dependabot's pull requests on the base branch are looked
 # at between runs: a green one is merged and brought into the milestone branch,
 # a red one is triaged by the judge (flaky: its failed jobs run again once;
-# broken or unclear: told to the owner with the judge's reason). With
+# broken or unclear: told to the owner with the judge's reason, or with DEPENDABOT_RED=task made a
+# task of the milestone, so the loop finds the cause and makes the update pass). With
 # STAGING_UP set, the project's services run next to the loop on free ports
 # (a staging), started with the loop and brought up to date after every
 # commit, so that the owner can open what it builds. With SPRINTLY_URL and
@@ -20,17 +23,18 @@
 # holds the prompts, autoloop.env, log/ and archive/; nothing is written here.
 # The parts that do not choose stages live in lib/ next to this file and are
 # sourced from it: the milestone's files and pull request (milestone.sh), the
-# checks of a pull request (pr.sh), Dependabot's pull requests (dependabot.sh)
-# and the staging (staging.sh); progress.py reads PROGRESS.md and result.py
+# checks of a pull request (pr.sh), Dependabot's pull requests (dependabot.sh),
+# the staging (staging.sh) and the aids a run can call (agent_tools.sh); progress.py reads PROGRESS.md and result.py
 # a run's result file for all of them; sprintly.py reports to Sprintly.
 #
 # Usage: core/kickoff.sh [--once] [--dry-run] [--print-stage]
 #   --once         run a single stage and exit (for testing the wrapper)
 #   --dry-run      print the stage and the claude command, run nothing
-#   --print-stage  print the next stage (plan, task, verify, blocked, bad_progress, ...) and exit
+#   --print-stage  print the next stage (plan, task, verify, blocked, stopped, bad_progress, ...) and exit
 #
 # Configuration: <project autoloop dir>/autoloop.env (copy autoloop.env.example;
-# git-ignored). Exit codes: 0 milestone done or iteration cap reached,
+# git-ignored). Exit codes: 0 milestone done or iteration cap reached (the cap
+# leaves STATUS STOPPED, which the next start sets back to RUNNING),
 # 2 blocked with no answer path (question in QUESTIONS.md, Telegram not
 # configured or no answer within ANSWER_WAIT_S), 3 setup error,
 # 4 usage limit wait longer than LIMIT_NOTIFY_HOURS.
@@ -71,9 +75,21 @@ readonly LIMIT_SLEEP_DEFAULT_S="${LIMIT_SLEEP_DEFAULT_S:-1800}"
 readonly LIMIT_SLEEP_MAX_S="${LIMIT_SLEEP_MAX_S:-10800}"
 readonly LIMIT_NOTIFY_HOURS="${LIMIT_NOTIFY_HOURS:-6}"
 readonly ANSWER_WAIT_S="${ANSWER_WAIT_S:-604800}"
+# wait: a question the judge passes to the owner blocks the loop until it is answered. provisional: one
+# the judge marks "proceed as proposed" is answered with its own proposal and the loop goes on; the owner
+# confirms or overrules it later, and an overruling becomes a task.
+readonly ANSWER_MODE="${ANSWER_MODE:-wait}"
+# wait: the milestone's pull request is merged by a person. squash, merge or rebase: the loop merges it
+# with that method once its checks are green and starts the next milestone.
+readonly MILESTONE_MERGE="${MILESTONE_MERGE:-wait}"
+# 1: LOCAL_GATE runs on the finished milestone before its pull request is opened; red reopens the
+# milestone with a fix task, as a red check would, without the round trip through CI.
+readonly LOCAL_GATE_BEFORE_PR="${LOCAL_GATE_BEFORE_PR:-0}"
 readonly MERGE_POLL_S="${MERGE_POLL_S:-600}"
 readonly CHECK_POLL_S="${CHECK_POLL_S:-120}"
 readonly CI_REOPEN_LIMIT="${CI_REOPEN_LIMIT:-3}"
+# How long a red check's run is waited for before its log is saved: gh has a run's log only when all its jobs ended.
+readonly CI_LOG_WAIT_S="${CI_LOG_WAIT_S:-3600}"
 readonly CI_FIX_ACCEPTANCE="${CI_FIX_ACCEPTANCE:-tools/lint/lint.sh}"
 # Run in place of CI when GitHub refuses to start the jobs for billing (bash -c, from the repository root).
 readonly LOCAL_GATE="${LOCAL_GATE:-${CI_FIX_ACCEPTANCE}}"
@@ -81,11 +97,19 @@ readonly LOCAL_GATE_TIMEOUT_S="${LOCAL_GATE_TIMEOUT_S:-7200}"
 readonly DEPENDABOT_MERGE="${DEPENDABOT_MERGE:-squash}"
 # Who looks at a red Dependabot pull request first: judge (a judge run triages it) or off (the owner is told).
 readonly DEPENDABOT_TRIAGE="${DEPENDABOT_TRIAGE:-judge}"
+# What becomes of a red one that running again does not help: report (the owner is told) or task (a task
+# of the current milestone: a run finds the cause and makes the update pass on the milestone branch).
+readonly DEPENDABOT_RED="${DEPENDABOT_RED:-report}"
 # The project's services while the loop runs (a staging the owner can open): STAGING_UP starts them
 # or brings them up to date with STAGING_PORT_<NAME> set to a free port for every name in
 # STAGING_SERVICES; empty means no staging. STAGING_DOWN stops them when the loop exits.
+# STAGING_CHECK runs against them after each STAGING_UP that brought them up, in the background; the
+# next STAGING_UP waits up to STAGING_CHECK_S seconds for it to finish instead of stopping it.
 readonly STAGING_UP="${STAGING_UP:-}"
+readonly STAGING_CHECK="${STAGING_CHECK:-}"
+readonly STAGING_CHECK_S="${STAGING_CHECK_S:-900}"
 readonly STAGING_DOWN="${STAGING_DOWN:-}"
+readonly STAGING_KEEP="${STAGING_KEEP:-0}"
 readonly STAGING_SERVICES="${STAGING_SERVICES:-}"
 readonly STAGING_PORT_BASE="${STAGING_PORT_BASE:-42000}"
 readonly STAGING_HOST="${STAGING_HOST:-$(hostname 2>/dev/null || echo localhost)}"
@@ -94,6 +118,14 @@ readonly PR_BODY_MAX_CHARS="${PR_BODY_MAX_CHARS:-60000}"
 readonly GIT_REMOTE="${GIT_REMOTE:-origin}"
 readonly BASE_BRANCH="${BASE_BRANCH:-main}"
 readonly PERMISSION_MODE="${PERMISSION_MODE:-acceptEdits}"
+# Aids every run can call from its shell (lib/agent_tools.sh), words: web-guidance (the web platform
+# guides of GoogleChrome/modern-web-guidance) and graphify (a graph of the repository's code); empty
+# means none. Each is installed once under AGENT_TOOLS_DIR at the version pinned here.
+readonly AGENT_TOOLS="${AGENT_TOOLS:-}"
+readonly AGENT_TOOLS_DIR="${AGENT_TOOLS_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/autoloop/agent-tools}"
+readonly WEB_GUIDANCE_VERSION="${WEB_GUIDANCE_VERSION:-1.0.1}"
+readonly GRAPHIFY_VERSION="${GRAPHIFY_VERSION:-0.9.111}"
+readonly AGENT_GRAPH_TIMEOUT_S="${AGENT_GRAPH_TIMEOUT_S:-600}"
 readonly CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 
 once=0
@@ -112,10 +144,17 @@ mkdir -p "${LOG_DIR}"
 readonly RUN_LOG="${LOG_DIR}/kickoff.log"
 readonly JUDGE_LOG="${LOG_DIR}/judge.log"
 # The staging's ports ("<name> <port>" lines), the output of STAGING_UP and STAGING_DOWN, and the
-# pid (with its start time) of a STAGING_UP that keeps running.
+# pid (with its start time) of a STAGING_UP that keeps running and of a STAGING_CHECK that runs.
 readonly STAGING_PORTS="${LOG_DIR}/staging.ports"
 readonly STAGING_LOG="${LOG_DIR}/staging.log"
 readonly STAGING_PID="${LOG_DIR}/staging.pid"
+readonly STAGING_CHECK_PID="${LOG_DIR}/staging-check.pid"
+# The agent tools' shims (put first on a run's PATH), the code graph, the output of installs and builds,
+# and one line per call a run made through a shim.
+readonly AGENT_TOOLS_BIN="${LOG_DIR}/agent-tools/bin"
+readonly AGENT_GRAPH_DIR="${LOG_DIR}/agent-tools/graph"
+readonly AGENT_TOOLS_LOG="${LOG_DIR}/agent-tools.log"
+readonly AGENT_TOOLS_CALLS="${LOG_DIR}/agent-tools-calls.log"
 
 # The parts of the loop that do not choose stages, sourced from this checkout: they use the settings
 # above and the functions below (log, notify, progress_field, prompt_file, invoke).
@@ -128,6 +167,8 @@ source "${HERE}/lib/pr.sh"
 source "${HERE}/lib/dependabot.sh"
 # shellcheck source=lib/staging.sh
 source "${HERE}/lib/staging.sh"
+# shellcheck source=lib/agent_tools.sh
+source "${HERE}/lib/agent_tools.sh"
 
 #######################################
 # Log a line with a UTC timestamp to stdout and the run log.
@@ -291,7 +332,16 @@ invoke() {
   prompt="$(cat "${prompt_file}")"
   # No subagents: they run in the background, and a run that ends its turn to wait for one never hears back.
   local -a cmd=("${CLAUDE_BIN}" -p "${prompt}" --model "${model}" --max-turns "${max_turns}"
-    --disallowedTools "Agent,Workflow" --output-format json --permission-mode "${PERMISSION_MODE}")
+    --disallowedTools "Agent,Workflow")
+  local run_path="${PATH}"
+  if ! (( dry_run )); then
+    agent_tools_args
+    if (( ${#AGENT_TOOL_ARGS[@]} )); then
+      cmd+=("${AGENT_TOOL_ARGS[@]}")
+      run_path="${AGENT_TOOLS_BIN}:${PATH}"
+    fi
+  fi
+  cmd+=(--output-format json --permission-mode "${PERMISSION_MODE}")
   if (( dry_run )); then
     log "dry-run ${stage}: ${cmd[*]:0:1} -p <${prompt_file}> --model ${model} --max-turns ${max_turns}"
     return 0
@@ -299,9 +349,9 @@ invoke() {
   log "stage ${stage} (${model}, max ${max_turns} turns) -> ${out_file}"
   local rc=0
   if command -v timeout >/dev/null 2>&1; then
-    (cd "${REPO_ROOT}" && timeout "${STAGE_TIMEOUT_S}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
+    (cd "${REPO_ROOT}" && PATH="${run_path}" timeout "${STAGE_TIMEOUT_S}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
   else
-    (cd "${REPO_ROOT}" && "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
+    (cd "${REPO_ROOT}" && PATH="${run_path}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
   fi
   if (( rc == 124 )); then
     log "stage ${stage} hit the ${STAGE_TIMEOUT_S}s timeout"
@@ -341,6 +391,49 @@ wait_for_limit() {
 }
 
 #######################################
+# The judge's prompt file. With ANSWER_MODE=provisional the core's prompts/judge-provisional.md (or the
+# project's) is appended to it and the whole kept as log/judge.prompt.md: it tells the judge when a
+# question it passes to the owner may be marked "Judge: proceed as proposed: ...".
+#######################################
+judge_prompt() {
+  local base
+  base="$(prompt_file judge)"
+  if [[ "${ANSWER_MODE}" != "provisional" ]]; then
+    echo "${base}"
+    return
+  fi
+  { cat "${base}"; echo; cat "$(prompt_file judge-provisional)"; } > "${LOG_DIR}/judge.prompt.md"
+  echo "${LOG_DIR}/judge.prompt.md"
+}
+
+#######################################
+# With ANSWER_MODE=provisional: go ahead on the proposal of every open question the judge marked
+# "proceed as proposed" (qa.py provisional records the provisional answer, tells the owner and sets
+# STATUS RUNNING when no question stays open).
+# Returns:
+#   0 the loop can go on (STATUS RUNNING), 1 a question still waits for the owner.
+#######################################
+proceed_on_proposals() {
+  local taken
+  [[ "${ANSWER_MODE}" == "provisional" ]] || return 1
+  taken="$(python3 -I "${HERE}/qa.py" provisional | grep -E '^provisional Q' | sed 's/^provisional //' | paste -sd' ' - || true)"
+  [[ -z "${taken}" ]] || log "went ahead on the proposal of ${taken}; the owner confirms or overrules"
+  [[ "$(progress_field STATUS)" == "RUNNING" ]]
+}
+
+#######################################
+# With ANSWER_MODE=provisional: read the chat once without waiting (qa.py poll). The owner's reply to a
+# provisional answer confirms it or overrules it; an overruling adds a task and sets a done milestone
+# RUNNING again. Never fails the loop.
+#######################################
+poll_answers() {
+  local heard
+  [[ "${ANSWER_MODE}" == "provisional" ]] || return 0
+  heard="$(python3 -I "${HERE}/qa.py" poll 2>> "${RUN_LOG}" | paste -sd';' - || true)"
+  [[ -z "${heard}" ]] || log "owner's replies: ${heard}"
+}
+
+#######################################
 # The judge run: a strong model answers the open questions that the project's documents settle and
 # passes the rest to the owner (a "Judge:" line under the question). Runs once per set of unjudged
 # questions; the answers and the passes are appended to log/judge.log (qa.py judged), which the
@@ -358,7 +451,7 @@ judge_questions() {
   fi
   log "judge run on Q${before_unjudged// /, Q}"
   sprintly heartbeat --status blocked --stage judge --detail "The judge run is reading the open questions."
-  invoke judge "${JUDGE_MODEL}" "$(prompt_file judge)" "${JUDGE_MAX_TURNS}" || rc=$?
+  invoke judge "${JUDGE_MODEL}" "$(judge_prompt)" "${JUDGE_MAX_TURNS}" || rc=$?
   iteration=$(( iteration + 1 ))
   if (( rc == 75 )); then
     wait_for_limit
@@ -377,6 +470,32 @@ judge_questions() {
     return 0
   fi
   return 1
+}
+
+#######################################
+# Wait for the owner's answers over Telegram, up to ANSWER_WAIT_S seconds, in slices of MERGE_POLL_S:
+# between two slices the base branch is merged in when it moved and the staging follows, so a loop
+# that waits days for an answer still shows what landed on the base branch.
+# Returns:
+#   qa.py wait's: 0 every question answered, 2 Telegram not configured, 3 no answer in time or no
+#   open question.
+#######################################
+wait_for_answers() {
+  local deadline left rc
+  deadline=$(( $(date +%s) + ANSWER_WAIT_S ))
+  while true; do
+    left=$(( deadline - $(date +%s) ))
+    (( left > 0 )) || left=0
+    (( left < MERGE_POLL_S )) || left="${MERGE_POLL_S}"
+    rc=0
+    python3 -I "${HERE}/qa.py" wait --timeout "${left}" | sed '/^timeout waiting for answers$/d' || rc=$?
+    (( rc == 3 )) || return "${rc}"
+    if (( $(date +%s) >= deadline )) || [[ -z "$(python3 -I "${HERE}/qa.py" list --ids)" ]]; then
+      return 3
+    fi
+    follow_base_branch
+    staging_sync
+  done
 }
 
 #######################################
@@ -422,6 +541,22 @@ check_settings() {
     judge|off) ;;
     *) echo "DEPENDABOT_TRIAGE must be judge or off, got '${DEPENDABOT_TRIAGE}'" >&2; exit 3 ;;
   esac
+  case "${DEPENDABOT_RED}" in
+    report|task) ;;
+    *) echo "DEPENDABOT_RED must be report or task, got '${DEPENDABOT_RED}'" >&2; exit 3 ;;
+  esac
+  case "${ANSWER_MODE}" in
+    wait|provisional) ;;
+    *) echo "ANSWER_MODE must be wait or provisional, got '${ANSWER_MODE}'" >&2; exit 3 ;;
+  esac
+  case "${MILESTONE_MERGE}" in
+    wait|squash|merge|rebase) ;;
+    *) echo "MILESTONE_MERGE must be wait, squash, merge or rebase, got '${MILESTONE_MERGE}'" >&2; exit 3 ;;
+  esac
+  if [[ "${LOCAL_GATE_BEFORE_PR}" != "0" && "${LOCAL_GATE_BEFORE_PR}" != "1" ]]; then
+    echo "LOCAL_GATE_BEFORE_PR must be 0 or 1, got '${LOCAL_GATE_BEFORE_PR}'" >&2
+    exit 3
+  fi
   local name
   # shellcheck disable=SC2086
   for name in ${STAGING_SERVICES}; do
@@ -436,10 +571,62 @@ check_settings() {
     echo "STAGING_PORT_BASE must be a port number, got '${STAGING_PORT_BASE}'" >&2
     exit 3
   fi
+  if [[ "${STAGING_KEEP}" != "0" && "${STAGING_KEEP}" != "1" ]]; then
+    echo "STAGING_KEEP must be 0 or 1, got '${STAGING_KEEP}'" >&2
+    exit 3
+  fi
   if [[ ! "${STAGING_READY_S}" =~ ^[0-9]+$ ]]; then
     echo "STAGING_READY_S must be a number of seconds, got '${STAGING_READY_S}'" >&2
     exit 3
   fi
+  if [[ -n "${STAGING_CHECK}" && -z "${STAGING_UP}" ]]; then
+    echo "STAGING_CHECK is set but STAGING_UP is empty: a check needs the staging it runs against" >&2
+    exit 3
+  fi
+  if [[ ! "${STAGING_CHECK_S}" =~ ^[0-9]+$ ]]; then
+    echo "STAGING_CHECK_S must be a number of seconds, got '${STAGING_CHECK_S}'" >&2
+    exit 3
+  fi
+  local tool
+  for tool in ${AGENT_TOOLS}; do
+    case "${tool}" in
+      web-guidance|graphify) ;;
+      *) echo "AGENT_TOOLS knows web-guidance and graphify, got '${tool}'" >&2; exit 3 ;;
+    esac
+  done
+  if [[ ! "${AGENT_GRAPH_TIMEOUT_S}" =~ ^[0-9]+$ ]]; then
+    echo "AGENT_GRAPH_TIMEOUT_S must be a number of seconds, got '${AGENT_GRAPH_TIMEOUT_S}'" >&2
+    exit 3
+  fi
+}
+
+#######################################
+# The cap ends the wrapper with work left, so PROGRESS.md says it: STATUS RUNNING becomes STOPPED with a Log
+# line, committed, and the hourly status report shows that the loop is down. BLOCKED and MILESTONE_DONE stay
+# as they are: they already say what the loop waits for, and the next start needs them.
+#######################################
+mark_stopped() {
+  local stamp
+  [[ "$(progress_field STATUS)" == "RUNNING" ]] || return 0
+  stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  sed -i.bak -e '1s/^STATUS: .*/STATUS: STOPPED/' -e "s/^UPDATED: .*/UPDATED: ${stamp}/" "${PROGRESS}" && rm -f "${PROGRESS}.bak"
+  printf -- '- %s wrapper: stopped at the iteration cap %s with work left; starting the loop again continues.\n' \
+    "${stamp}" "${MAX_ITERATIONS}" >> "${PROGRESS}"
+  git add PROGRESS.md && git commit -q -m "autoloop: stopped at the iteration cap ${MAX_ITERATIONS}" || true
+}
+
+#######################################
+# A start after the cap: STATUS STOPPED goes back to RUNNING, committed. A dry run changes nothing.
+#######################################
+resume_stopped() {
+  [[ "$(progress_field STATUS)" == "STOPPED" ]] || return 0
+  if (( dry_run )); then
+    log "dry-run: would set STATUS RUNNING (STOPPED at the iteration cap)"
+    return 0
+  fi
+  sed -i.bak -e '1s/^STATUS: .*/STATUS: RUNNING/' -e "s/^UPDATED: .*/UPDATED: $(date -u +%Y-%m-%dT%H:%M:%SZ)/" "${PROGRESS}" && rm -f "${PROGRESS}.bak"
+  git add PROGRESS.md && git commit -q -m "autoloop: started again after the iteration cap" || true
+  log "STATUS STOPPED (the iteration cap): set RUNNING, continuing"
 }
 
 main() {
@@ -455,6 +642,8 @@ main() {
     exit 3
   fi
   ensure_branch
+  resume_stopped
+  (( dry_run )) || agent_tools_setup
   staging_start
   # staging_start set its own EXIT trap; this one replaces it and stops the staging as well.
   sprintly_start
@@ -464,6 +653,8 @@ main() {
   local stage head_before progress_before rc=0
   while (( iteration < MAX_ITERATIONS )); do
     (( dry_run )) || check_dependabot_prs
+    (( dry_run )) || follow_base_branch
+    (( dry_run )) || poll_answers
     staging_sync
     stage="$(next_stage)"
     # Sprintly sees the files as the last run left them, and what happens next.
@@ -491,10 +682,14 @@ main() {
           log "every question answered by the judge; resuming"
           continue
         fi
+        if proceed_on_proposals; then
+          log "no question waits for the owner; resuming on the provisional answers"
+          continue
+        fi
         notify "autoloop: BLOCKED on $(progress_field MILESTONE). $(python3 -I "${HERE}/qa.py" list --ids | wc -w) question(s) for you in QUESTIONS.md; they follow. Reply \"Q<n> <answer>\" to each."
         python3 -I "${HERE}/qa.py" send || true
         sprintly heartbeat --status blocked --stage "owner" --detail "Waiting for the owner's answers."
-        if python3 -I "${HERE}/qa.py" wait --timeout "${ANSWER_WAIT_S}" && [[ "$(progress_field STATUS)" == "RUNNING" ]]; then
+        if wait_for_answers && [[ "$(progress_field STATUS)" == "RUNNING" ]]; then
           log "questions answered over Telegram; resuming"
           notify "autoloop: answers recorded in DECISIONS.md, resuming $(progress_field MILESTONE)"
           continue
@@ -510,10 +705,20 @@ main() {
           notify "autoloop: milestone ${done_ms} DONE on branch $(git rev-parse --abbrev-ref HEAD); gh is not installed, so open the pull request, merge it, set the next MILESTONE and STATUS: RUNNING by hand."
           exit 0
         fi
+        if [[ "${LOCAL_GATE_BEFORE_PR}" == "1" ]] && ! gate_before_pr; then
+          log "local gate red on ${done_ms} before its pull request: ${pr_failing}"
+          reopen_for_ci "${pr_failing}"
+          continue
+        fi
         archive_milestone
         pr_url="$(open_pr)" || { notify "autoloop: milestone ${done_ms} DONE but the push or pull request failed; see kickoff.log"; exit 3; }
-        notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks and waits for the merge, then starts the next milestone."
-        sprintly sync --status waiting_merge --stage "merge" --detail "Pull request open; waiting for its checks and the merge." --pr-url "${pr_url}"
+        if [[ "${MILESTONE_MERGE}" == "wait" ]]; then
+          notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks and waits for the merge, then starts the next milestone."
+          sprintly sync --status waiting_merge --stage "merge" --detail "Pull request open; waiting for its checks and the merge." --pr-url "${pr_url}"
+        else
+          notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks, merges it when they are green (${MILESTONE_MERGE}) and starts the next milestone."
+          sprintly sync --status waiting_merge --stage "merge" --detail "Pull request open; the loop merges it when its checks are green." --pr-url "${pr_url}"
+        fi
         rc=0
         wait_for_pr || rc=$?
         case "${rc}" in
@@ -527,6 +732,9 @@ main() {
           3)
             notify "autoloop: CI is green on the pull request for ${done_ms} but carries warning annotations; the milestone is reopened so the planning run considers them. $(tail -1 "${PROGRESS}" | cut -c1-300)"
             continue ;;
+          4)
+            notify "autoloop: ${done_ms} is reopened while its pull request waited: you overruled a provisional answer. $(tail -1 "${PROGRESS}" | cut -c1-300)"
+            continue ;;
         esac
         next_ms="$(next_milestone "${done_ms}")"
         if [[ -z "${next_ms}" ]]; then
@@ -537,8 +745,11 @@ main() {
         start_next_milestone "${next_ms}" || exit 3
         notify "autoloop: ${done_ms} merged; starting ${next_ms} ($(milestone_title "${next_ms}"))."
         continue ;;
+      stopped)
+        log "STATUS STOPPED: the iteration cap ended the last run; a start sets it RUNNING"
+        exit 0 ;;
       bad_status)
-        log "PROGRESS.md STATUS line is not RUNNING/BLOCKED/MILESTONE_DONE"
+        log "PROGRESS.md STATUS line is not RUNNING/BLOCKED/MILESTONE_DONE/STOPPED"
         exit 3 ;;
       bad_progress)
         log "PROGRESS.md has a task field outside a task: $(orphan_field)"
@@ -602,7 +813,7 @@ main() {
         sed -i.bak '1s/^STATUS: .*/STATUS: BLOCKED/' "${PROGRESS}" && rm -f "${PROGRESS}.bak"
         local next_q last_result reason
         next_q="$(next_question_id)"
-        last_result="$(ls -t "${LOG_DIR}"/*-"${stage}".json 2>/dev/null | head -1)"
+        last_result="$(ls -t "${LOG_DIR}"/*-"${stage}".json 2>/dev/null | sed -n 1p || true)"
         reason="$(run_reason "${last_result}")"
         printf '\n## Q%s (%s): no progress after %d %s runs; what should the loop do?\nContext: %d %s runs ended with no commit%s. Last result: %s\nThe last run said: %s\nProposed: read that file, fix the cause (a refused command, too few turns, a failing acceptance), answer with the instruction for the next run.\nAnswer:\n' \
           "${next_q}" "$(date -u +%F)" "${blocked_after}" "${stage}" "${blocked_after}" "${stage}" "${detail}" "${last_result:-none}" "${reason}" >> "${QUESTIONS}"
@@ -624,7 +835,8 @@ main() {
     fi
   done
   log "iteration cap ${MAX_ITERATIONS} reached"
-  notify "autoloop: iteration cap reached on $(progress_field MILESTONE); restart to continue"
+  mark_stopped
+  notify "autoloop: iteration cap ${MAX_ITERATIONS} reached on $(progress_field MILESTONE), STATUS $(progress_field STATUS): the loop is down, start it again to continue"
 }
 
 main "$@"
