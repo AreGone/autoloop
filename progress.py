@@ -12,6 +12,8 @@ Usage:
                                     heading): "<line>: <first 60 characters>"; nothing when there is none
   progress.py <file> task-model     the model: line of the task the implementer will pick (the first [~],
                                     else the first [!], else the first [ ]); nothing when it has none
+  progress.py <file> tasks-json     every task as one JSON list, in file order: id, title, mark (" ", "~", "!",
+                                    "x") and fields (each task field's text, continuation lines joined)
 
 The task format is MILESTONES.md "Task format in PROGRESS.md": a task is a "- [<state>] T<id> ..." line
 followed by "  - <field>:" lines (files, reads, design, acceptance, model, notes, verified). A line indented
@@ -20,11 +22,13 @@ deeper is a continuation, never a field; the Log section is not searched for orp
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import sys
 
 TASK_RE = re.compile(r"^- \[(.)\] T")
+HEADING_RE = re.compile(r"^- \[(.)\] (T\S*)\s*(.*)$")
 FIELD_RE = re.compile(r"^  - (files|reads|design|acceptance|model|notes|verified):")
 STATES = {" ": "open", "~": "inprogress", "!": "reopened", "x": "done"}
 
@@ -111,6 +115,45 @@ def task_model(lines: list[str]) -> str:
     return ""
 
 
+def task_records(lines: list[str]) -> list[dict]:
+    """Every task with its id, title, mark and fields, for a reader outside the loop (sprintly.py).
+
+    A field's text is its own line and the continuation lines under it (indented deeper), joined by
+    newlines. A task with a mark the loop does not know is left out, as counts() leaves it out.
+    """
+    records: list[dict] = []
+    current: dict | None = None
+    name = ""
+    for line in lines:
+        if line.startswith("## Log"):
+            break
+        heading = HEADING_RE.match(line)
+        if heading:
+            current = None
+            if heading.group(1) in STATES:
+                current = {
+                    "id": heading.group(2).rstrip(":.,"),
+                    "title": heading.group(3).strip(),
+                    "mark": heading.group(1),
+                    "fields": {},
+                }
+                records.append(current)
+            name = ""
+            continue
+        if line.startswith("- [") or current is None:
+            current, name = None, ""
+            continue
+        match = FIELD_RE.match(line)
+        if match:
+            name = match.group(1)
+            current["fields"].setdefault(name, line[match.end() :].strip())
+        elif name and line.startswith("   ") and line.strip():
+            current["fields"][name] = (current["fields"][name] + "\n" + line.strip()).strip()
+        elif not line.strip():
+            name = ""
+    return records
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 3:
         print(__doc__, file=sys.stderr)
@@ -130,6 +173,8 @@ def main(argv: list[str]) -> int:
             print(found)
     elif command == "task-model":
         print(task_model(lines))
+    elif command == "tasks-json":
+        print(json.dumps(task_records(lines)))
     else:
         print(__doc__, file=sys.stderr)
         return 2

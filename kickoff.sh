@@ -13,7 +13,9 @@
 # task of the milestone, so the loop finds the cause and makes the update pass). With
 # STAGING_UP set, the project's services run next to the loop on free ports
 # (a staging), started with the loop and brought up to date after every
-# commit, so that the owner can open what it builds.
+# commit, so that the owner can open what it builds. With SPRINTLY_URL and
+# SPRINTLY_TOKEN set, the loop reports to Sprintly: the roadmap and the tasks
+# after every run, a heartbeat in between, and its last word when it exits.
 #
 # This file is the shared core (https://github.com/AreGone/autoloop), checked
 # out as a submodule under the project's autoloop directory, by default
@@ -23,7 +25,7 @@
 # sourced from it: the milestone's files and pull request (milestone.sh), the
 # checks of a pull request (pr.sh), Dependabot's pull requests (dependabot.sh),
 # the staging (staging.sh) and the aids a run can call (agent_tools.sh); progress.py reads PROGRESS.md and result.py
-# a run's result file for all of them.
+# a run's result file for all of them; sprintly.py reports to Sprintly.
 #
 # Usage: core/kickoff.sh [--once] [--dry-run] [--print-stage]
 #   --once         run a single stage and exit (for testing the wrapper)
@@ -190,6 +192,44 @@ notify() {
 }
 
 #######################################
+# Report to Sprintly (sprintly.py: sync, heartbeat, stopped); it does nothing without SPRINTLY_URL and
+# SPRINTLY_TOKEN. Never fails the loop: a refused or unreachable Sprintly is one line in the log.
+# Arguments:
+#   The sprintly.py command and its arguments.
+#######################################
+sprintly() {
+  (( dry_run )) && return 0
+  python3 -I "${HERE}/sprintly.py" "$@" < /dev/null >> "${RUN_LOG}" 2>&1 \
+    || log "sprintly: $1 failed (ignored); the reason is in ${AUTOLOOP_REL}/log/kickoff.log"
+}
+
+#######################################
+# When Sprintly is configured: a heartbeat every SPRINTLY_HEARTBEAT_S seconds for as long as this
+# process lives, from a background process of its own, so that a long run or a long wait still
+# reads as "live". It writes to the run log only and ends with the loop.
+#######################################
+sprintly_start() {
+  (( dry_run )) && return 0
+  python3 -I "${HERE}/sprintly.py" beat --pid $$ < /dev/null >> "${RUN_LOG}" 2>&1 &
+  sprintly_beat_pid=$!
+}
+
+#######################################
+# At exit: the heartbeats stop, Sprintly hears the loop's last word (stopped, or finished after the
+# last milestone), and the staging, when the loop started one, is stopped. The exit code stays.
+#######################################
+loop_exit() {
+  if [[ -n "${sprintly_beat_pid:-}" ]]; then
+    kill "${sprintly_beat_pid}" 2>/dev/null || true
+    wait "${sprintly_beat_pid}" 2>/dev/null || true
+    sprintly stopped
+  fi
+  if [[ -n "${STAGING_UP}" ]] && ! (( dry_run )); then
+    staging_stop
+  fi
+}
+
+#######################################
 # The prompt file of a run: the project's prompts/<name>.md when it exists, else the core's.
 # Arguments:
 #   The run name (plan, task, verify, judge, dependabot).
@@ -342,6 +382,7 @@ wait_for_limit() {
     (( limit_backoff_s > LIMIT_SLEEP_MAX_S )) && limit_backoff_s="${LIMIT_SLEEP_MAX_S}"
   fi
   log "usage limit: sleeping ${sleep_s}s"
+  sprintly heartbeat --status sleeping --stage "usage limit" --detail "Usage limit reached; trying again in $(( sleep_s / 60 + 1 )) min."
   if (( sleep_s > LIMIT_NOTIFY_HOURS * 3600 )); then
     notify "autoloop: usage limit, reset in $(( sleep_s / 3600 )) h; exiting (weekly cap?). Restart kickoff.sh later."
     exit 4
@@ -409,6 +450,7 @@ judge_questions() {
     return 3
   fi
   log "judge run on Q${before_unjudged// /, Q}"
+  sprintly heartbeat --status blocked --stage judge --detail "The judge run is reading the open questions."
   invoke judge "${JUDGE_MODEL}" "$(judge_prompt)" "${JUDGE_MAX_TURNS}" || rc=$?
   iteration=$(( iteration + 1 ))
   if (( rc == 75 )); then
@@ -603,6 +645,9 @@ main() {
   resume_stopped
   (( dry_run )) || agent_tools_setup
   staging_start
+  # staging_start set its own EXIT trap; this one replaces it and stops the staging as well.
+  sprintly_start
+  trap loop_exit EXIT
 
   local iteration=0 no_progress=0 no_commit=0 no_progress_blocks=0 judge_allowed=1 progress_repairs=0 limit_backoff_s="${LIMIT_SLEEP_DEFAULT_S}"
   local stage head_before progress_before rc=0
@@ -612,6 +657,12 @@ main() {
     (( dry_run )) || poll_answers
     staging_sync
     stage="$(next_stage)"
+    # Sprintly sees the files as the last run left them, and what happens next.
+    case "${stage}" in
+      blocked) sprintly sync --status blocked --stage questions ;;
+      milestone_done) sprintly sync --status waiting_merge --stage "pull request" ;;
+      plan|task|verify) sprintly sync --status running --stage "${stage}" ;;
+    esac
     case "${stage}" in
       blocked)
         log "STATUS BLOCKED: see QUESTIONS.md"
@@ -637,6 +688,7 @@ main() {
         fi
         notify "autoloop: BLOCKED on $(progress_field MILESTONE). $(python3 -I "${HERE}/qa.py" list --ids | wc -w) question(s) for you in QUESTIONS.md; they follow. Reply \"Q<n> <answer>\" to each."
         python3 -I "${HERE}/qa.py" send || true
+        sprintly heartbeat --status blocked --stage "owner" --detail "Waiting for the owner's answers."
         if wait_for_answers && [[ "$(progress_field STATUS)" == "RUNNING" ]]; then
           log "questions answered over Telegram; resuming"
           notify "autoloop: answers recorded in DECISIONS.md, resuming $(progress_field MILESTONE)"
@@ -662,8 +714,10 @@ main() {
         pr_url="$(open_pr)" || { notify "autoloop: milestone ${done_ms} DONE but the push or pull request failed; see kickoff.log"; exit 3; }
         if [[ "${MILESTONE_MERGE}" == "wait" ]]; then
           notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks and waits for the merge, then starts the next milestone."
+          sprintly sync --status waiting_merge --stage "merge" --detail "Pull request open; waiting for its checks and the merge." --pr-url "${pr_url}"
         else
           notify "autoloop: milestone ${done_ms} DONE. Pull request: ${pr_url}. The loop watches its checks, merges it when they are green (${MILESTONE_MERGE}) and starts the next milestone."
+          sprintly sync --status waiting_merge --stage "merge" --detail "Pull request open; the loop merges it when its checks are green." --pr-url "${pr_url}"
         fi
         rc=0
         wait_for_pr || rc=$?
@@ -685,6 +739,7 @@ main() {
         next_ms="$(next_milestone "${done_ms}")"
         if [[ -z "${next_ms}" ]]; then
           notify "autoloop: ${done_ms} merged and it was the last milestone in MILESTONES.md. Done."
+          sprintly sync --status finished --stage "" --detail "${done_ms} merged; it was the last milestone."
           exit 0
         fi
         start_next_milestone "${next_ms}" || exit 3
