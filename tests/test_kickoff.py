@@ -755,6 +755,42 @@ exit "$rc"
         args = (self.tmp / "args").read_text().splitlines()
         self.assertEqual(args[args.index("--model") + 1], "opus")
 
+    def test_a_run_may_keep_a_command_in_the_foreground_for_the_stage_timeout(self):
+        fake = (
+            f'#!/usr/bin/env bash\necho "$BASH_MAX_TIMEOUT_MS" > "{self.tmp}/bash_max"\n'
+            + FAKE_COMMIT.split("\n", 1)[1]
+        )
+        self.run_loop(fake, "--once", STAGE_TIMEOUT_S="70")
+        self.assertEqual((self.tmp / "bash_max").read_text(), "70000\n")
+        self.run_loop(fake, "--once", STAGE_TIMEOUT_S="70", BASH_MAX_TIMEOUT_MS="5")
+        self.assertEqual((self.tmp / "bash_max").read_text(), "5\n")
+
+    def test_the_cap_counts_the_stages_of_one_milestone(self):
+        # The first run ends M1; the loop merges its green pull request and starts M2, whose runs count from zero:
+        # with a cap of 2, three runs in all, where a count over the wrapper's lifetime would stop after two.
+        self.add_remote()
+        gh = self.bin / "gh"
+        (self.bin / "gh-fake").write_text(gh.read_text())
+        (self.bin / "gh-fake").chmod(0o755)
+        gh.write_text(
+            '#!/usr/bin/env bash\nFAKE_GREEN_AT="$(git rev-parse HEAD)" exec "$(dirname "$0")/gh-fake" "$@"\n'
+        )
+        fake = """#!/usr/bin/env bash
+echo x >> "$FAKE_COUNT"
+if [ "$(wc -l < "$FAKE_COUNT")" -eq 1 ]; then
+  sed -i.bak -e '1s/.*/STATUS: MILESTONE_DONE/' -e 's/^- \\[ \\] T/- [x] T/' PROGRESS.md && rm -f PROGRESS.md.bak
+  git commit -q -am "M1 done"
+else
+  git commit -q --allow-empty -m "fake work"
+fi
+echo '{"is_error": false, "result": "ok"}'
+"""
+        result = self.run_loop(fake, MAX_ITERATIONS="2", MILESTONE_MERGE="squash", MERGE_POLL_S="1", CHECK_POLL_S="1")
+        run_log = self.loop / "log" / "kickoff.log"
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout + run_log.read_text())
+        self.assertIn("MILESTONE: M2\n", self.read("PROGRESS.md"))
+        self.assertEqual(self.calls(), 3, result.stdout)
+
     # Progress guard
 
     def test_runs_without_commit_block_and_ask(self):
