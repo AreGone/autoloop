@@ -347,6 +347,10 @@ invoke() {
     return 0
   fi
   log "stage ${stage} (${model}, max ${max_turns} turns) -> ${out_file}"
+  # A run may keep one command in the foreground for as long as the stage lasts (Claude Code's Bash tool stops at
+  # ten minutes otherwise), so a long suite need not go to the background, where a run that ends its turn to wait
+  # for it sits idle until the stage timeout.
+  export BASH_MAX_TIMEOUT_MS="${BASH_MAX_TIMEOUT_MS:-$(( STAGE_TIMEOUT_S * 1000 ))}"
   local rc=0
   if command -v timeout >/dev/null 2>&1; then
     (cd "${REPO_ROOT}" && PATH="${run_path}" timeout "${STAGE_TIMEOUT_S}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
@@ -743,6 +747,7 @@ main() {
           exit 0
         fi
         start_next_milestone "${next_ms}" || exit 3
+        iteration=0   # the cap bounds one milestone's stages, not the wrapper's lifetime
         notify "autoloop: ${done_ms} merged; starting ${next_ms} ($(milestone_title "${next_ms}"))."
         continue ;;
       stopped)

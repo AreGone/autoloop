@@ -13,7 +13,12 @@ lines of `PROGRESS.md` and the task checkboxes; no run is a continued
 session, so each one starts from the project's `CLAUDE.md` and the task
 entry. Runs have no `Agent` or `Workflow` tool: a subagent runs in the
 background, and its report never reaches a run that ended its turn to wait
-for it.
+for it. For the same reason a run can keep a long command in the foreground:
+the wrapper sets `BASH_MAX_TIMEOUT_MS` to the stage timeout (unless the
+environment already sets it), so a suite that takes an hour runs with an
+explicit `timeout` instead of in the background. The project's prompts
+should say so: a run that starts a command in the background and ends its
+turn sits idle until `STAGE_TIMEOUT_S`.
 
 ```text
 kickoff.sh loop
@@ -62,7 +67,8 @@ kickoff.sh loop
   ├── [!] or [ ] or [~] task -> task run    (TASK_MODEL or the task's model: line, prompts/task.md)
   └── all verified           -> plan run runs the milestone acceptance
 usage limit  -> sleep until reset (or default, doubling); exit 4 when longer than LIMIT_NOTIFY_HOURS
-iteration cap -> after MAX_ITERATIONS stages the wrapper exits 0: STATUS RUNNING becomes STOPPED with a Log
+iteration cap -> after MAX_ITERATIONS stages of one milestone (the count starts again when the wrapper starts
+                the next milestone, and at every start of the wrapper) the wrapper exits 0: STATUS RUNNING becomes STOPPED with a Log
                 line (committed, Telegram), so PROGRESS.md and the hourly report show the loop is down; the
                 next start sets RUNNING and continues. BLOCKED and MILESTONE_DONE are left as they are
 no progress  -> after NO_PROGRESS_LIMIT runs without a commit: STATUS BLOCKED with a question that names
