@@ -2091,9 +2091,36 @@ echo '{"is_error": false, "result": "ok"}'
         self.assertEqual(result.returncode, 0, result.stderr)
         questions = self.read("QUESTIONS.md")
         self.assertNotIn("## Q1 (", questions.split("```")[-1])
-        self.assertIn("(no open questions)\n\n## Q2 (2026-11-01, task T1.1)", questions)
+        self.assertIn(
+            "(no open questions)\n\nLast id used: Q2. The next question is numbered above it.\n\n"
+            "## Q2 (2026-11-01, task T1.1)",
+            questions,
+        )
         self.assertEqual(self.qa("list", "--ids", "--provisional").stdout.strip(), "2")
         self.assertEqual(self.call("next_question_id").stdout.strip(), "3")
+
+    def test_id_of_a_question_that_left_the_file_is_not_given_again(self):
+        # The carried provisional question has the lower id; the answered one, with the highest, leaves.
+        answered = OPEN_Q.replace("Q1 (", "Q2 (").replace("Answer:", "Answer: 8080 (telegram, 2026-11-01)")
+        self.block_with_question(PROVISIONAL_Q + "\n" + answered)
+        self.qa("provisional")
+        self.assertEqual(self.call("write_fresh_questions").returncode, 0)
+        questions = self.read("QUESTIONS.md")
+        self.assertNotIn("## Q2 (", questions.split("```")[-1])
+        self.assertIn("\nLast id used: Q2. The next question is numbered above it.\n", questions)
+        self.assertEqual(self.call("next_question_id").stdout.strip(), "3")
+        # A later milestone with no question of its own keeps the line, once, and the open list stays right.
+        self.assertEqual(self.call("write_fresh_questions").returncode, 0)
+        again = self.read("QUESTIONS.md")
+        self.assertEqual(again.count("Last id used:"), 1)
+        self.assertEqual(again, questions)
+        self.assertEqual(self.call("next_question_id").stdout.strip(), "3")
+        self.assertEqual(self.qa("list", "--ids").stdout.strip(), "")
+
+    def test_fresh_questions_file_of_a_project_that_never_asked_has_no_last_id_line(self):
+        self.assertEqual(self.call("write_fresh_questions").returncode, 0)
+        self.assertNotIn("Last id used:", self.read("QUESTIONS.md"))
+        self.assertEqual(self.call("next_question_id").stdout.strip(), "1")
 
     def test_question_with_a_proposal_is_sent_with_its_button_text(self):
         self.block_with_question()
