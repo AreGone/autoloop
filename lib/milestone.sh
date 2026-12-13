@@ -29,10 +29,14 @@ next_milestone() {
 
 #######################################
 # The id of the next question in QUESTIONS.md: one above the highest "## Q<n>" heading outside a
-# code fence (the format example in the file's header is inside one).
+# code fence (the format example in the file's header is inside one) and above the "Last id used:
+# Q<n>" line that write_fresh_questions leaves, so that an id of an archived milestone is not given again.
 #######################################
 next_question_id() {
-  awk '/^```/ {fence = !fence; next} !fence && /^## Q[0-9]+/ {sub(/^## Q/, ""); sub(/[^0-9].*/, ""); if ($0 + 0 > max) max = $0 + 0} END {print max + 1}' "${QUESTIONS}"
+  awk '/^```/ {fence = !fence; next}
+    !fence && /^## Q[0-9]+/ {sub(/^## Q/, ""); sub(/[^0-9].*/, ""); if ($0 + 0 > max) max = $0 + 0}
+    !fence && /^Last id used: Q[0-9]+/ {sub(/^Last id used: Q/, ""); sub(/[^0-9].*/, ""); if ($0 + 0 > max) max = $0 + 0}
+    END {print max + 1}' "${QUESTIONS}"
 }
 
 #######################################
@@ -182,14 +186,23 @@ write_fresh_progress() {
 #######################################
 # Write a fresh QUESTIONS.md: the header and format, and no question but the provisional answers the
 # owner has neither confirmed nor overruled (qa.py carry), which stay so that the reply still finds them.
+# The questions that leave the file take their ids with them, so the header keeps the highest one in
+# its "Last id used: Q<n>" line: the next question, by the wrapper or by a run, is numbered above it.
 #######################################
 write_fresh_questions() {
-  local carried
+  local carried last
   carried="$(python3 -I "${HERE}/qa.py" carry 2>/dev/null || true)"
+  last="$(( $(next_question_id) - 1 ))"
   # Everything before the first question heading outside a code fence is the file's header and format
-  # (the format example inside the fence stays); the header ends with "(no open questions)".
-  awk '/^```/ {fence = !fence} !fence && /^## Q/ {exit} {print}' "${QUESTIONS}" > "${QUESTIONS}.tmp"
+  # (the format example inside the fence stays); the header ends with "(no open questions)" and, once a
+  # question has been asked, the "Last id used" line.
+  awk '/^```/ {fence = !fence} !fence && /^## Q/ {exit} !fence && /^Last id used: Q/ {next} {print}' "${QUESTIONS}" \
+    | awk '{lines[NR] = $0} END {n = NR; while (n > 0 && lines[n] == "") n--; for (i = 1; i <= n; i++) print lines[i]}' \
+    > "${QUESTIONS}.tmp"
   grep -q '^(no open questions)' "${QUESTIONS}.tmp" || echo "(no open questions)" >> "${QUESTIONS}.tmp"
+  if (( last > 0 )); then
+    printf '\nLast id used: Q%s. The next question is numbered above it.\n' "${last}" >> "${QUESTIONS}.tmp"
+  fi
   if [[ -n "${carried}" ]]; then
     printf '\n%s\n' "${carried}" >> "${QUESTIONS}.tmp"
   fi
