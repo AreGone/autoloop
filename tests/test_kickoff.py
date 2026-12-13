@@ -2572,6 +2572,23 @@ echo '{"is_error": false, "result": "ok"}'
         self.assertEqual(first["tasks"][0]["verified"], "ran green 2026-11-02")
         self.assertEqual(first["tasks"][2]["notes"], "the check failed")
 
+    def test_snapshot_puts_the_task_a_task_run_picks_in_progress(self):
+        second = TASK.replace("T1.1", "T1.2")
+        self.write_progress(HEADER + TASK + second + LOG)
+
+        def states(*args: str) -> list[str]:
+            return [t["state"] for t in self.snapshot(*args)["workstreams"][0]["tasks"]]
+
+        # The mark is still [ ] when the wrapper syncs before the run: the first open task is the one.
+        self.assertEqual(states("--status", "running", "--stage", "task"), ["in_progress", "planned"])
+        self.assertEqual(states(), ["in_progress", "planned"])
+        # Not while the loop does something else, or nothing.
+        for args in (("--stage", "plan"), ("--status", "sleeping", "--stage", "task"), ("--status", "stopped")):
+            self.assertEqual(states(*args), ["planned", "planned"], args)
+        # A task already under way is the one the run picks; the open one after it stays planned.
+        self.write_progress(HEADER + TASK.replace("[ ]", "[~]") + second + LOG)
+        self.assertEqual(states("--status", "running", "--stage", "task"), ["in_progress", "planned"])
+
     def test_snapshot_follows_the_status_line_and_the_wrapper(self):
         self.write_progress(BLOCKED_HEADER + TASK + LOG)
         self.assertEqual(self.snapshot()["loop"]["status"], "blocked")
