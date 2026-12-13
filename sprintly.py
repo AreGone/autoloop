@@ -28,7 +28,9 @@ What is sent, from the files:
   workstreams      "## M<n>: title" headings of MILESTONES.md, in order: before the current one done, the
                    current one in_progress (verification once STATUS is MILESTONE_DONE), after it planned
   tasks            of the current milestone, ref "<milestone>.<task id>": [ ] planned, [~] in_progress,
-                   [!] in_progress and reopened, [x] verification until its verified: line is filled, then done
+                   [!] in_progress and reopened, [x] verification until its verified: line is filled, then done.
+                   While the loop is running a task run, the task that run picks is in_progress as well,
+                   though its mark is still [ ].
 
 Settings, in <project autoloop dir>/autoloop.env: SPRINTLY_URL (the address people open Sprintly at) and
 SPRINTLY_TOKEN (the project's agent key, from its "agent workstreams" page). Without both every command
@@ -105,8 +107,11 @@ def task_state(mark: str, verified: str, archived: bool) -> tuple[str, bool]:
     return ("in_progress" if mark == "~" else "planned"), False
 
 
-def tasks_of(milestone: str, lines: list[str], archived: bool = False) -> list[dict]:
-    """The tasks of a PROGRESS.md as Sprintly takes them; a repeated id keeps its first task."""
+def tasks_of(milestone: str, lines: list[str], archived: bool = False, running: dict | None = None) -> list[dict]:
+    """The tasks of a PROGRESS.md as Sprintly takes them; a repeated id keeps its first task.
+
+    running is the record of the task a task run is working on: in progress, whatever its mark says.
+    """
     out, seen = [], set()
     for record in progress.task_records(lines):
         task_ref = ref(f"{milestone}.{record['id']}")
@@ -115,6 +120,8 @@ def tasks_of(milestone: str, lines: list[str], archived: bool = False) -> list[d
         seen.add(task_ref)
         fields = record["fields"]
         state, reopened = task_state(record["mark"], fields.get("verified", ""), archived)
+        if record == running and state == "planned":
+            state = "in_progress"
         task: dict = {"ref": task_ref, "title": cut(record["title"] or record["id"], MAX_TITLE), "state": state}
         if reopened:
             task["reopened"] = True
@@ -154,18 +161,23 @@ def branch() -> str:
     return done.stdout.strip() if done.returncode == 0 else ""
 
 
-def current_task(lines: list[str], stage: str) -> str:
-    """What a run of the stage works on: the task the implementer picks, or the one awaiting verification."""
-    records = progress.task_records(lines)
+def picked(records: list[dict], stage: str) -> dict | None:
+    """The record a run of the stage works on: the task the implementer picks, or the one awaiting verification."""
     if stage == "verify":
-        picked = [r for r in records if r["mark"] == "x" and not r["fields"].get("verified", "").strip()][:1]
+        found = [r for r in records if r["mark"] == "x" and not r["fields"].get("verified", "").strip()][:1]
     elif stage == "task":
-        picked = next(
+        found = next(
             ([r for r in records if r["mark"] == m][:1] for m in "~! " if any(r["mark"] == m for r in records)), []
         )
     else:
-        picked = []
-    return f"{picked[0]['id']} {picked[0]['title']}".strip() if picked else ""
+        found = []
+    return found[0] if found else None
+
+
+def current_task(lines: list[str], stage: str) -> str:
+    """What a run of the stage works on, as the loop's detail says it."""
+    record = picked(progress.task_records(lines), stage)
+    return f"{record['id']} {record['title']}".strip() if record else ""
 
 
 def read_state() -> dict:
@@ -217,6 +229,11 @@ def snapshot(args: argparse.Namespace, backfill: bool = False) -> dict:
     at = ids.index(current) if current in ids else -1
     finished = loop["status"] == "finished"
     merging = progress.field(lines, "STATUS") == "MILESTONE_DONE"
+    # The implementer has not marked its task yet when the snapshot leaves, so the wrapper's word that a
+    # task run is on is what puts that task in progress; any other snapshot shows the marks as they are.
+    running = None
+    if loop["status"] == "running" and loop["stage"] == "task":
+        running = picked(progress.task_records(lines), "task")
     workstreams = []
     for n, (milestone, title) in enumerate(roadmap):
         ws: dict = {"ref": ref(milestone), "title": cut(title, MAX_TITLE)}
@@ -228,7 +245,7 @@ def snapshot(args: argparse.Namespace, backfill: bool = False) -> dict:
             ws["status"] = "planned"
         archive = ARCHIVE / milestone / "PROGRESS.md"
         if n == at:
-            ws["tasks"] = tasks_of(milestone, lines, archived=finished)
+            ws["tasks"] = tasks_of(milestone, lines, archived=finished, running=running)
         elif backfill and archive.exists():
             ws["tasks"] = tasks_of(milestone, read_lines(archive), archived=True)
         workstreams.append(ws)

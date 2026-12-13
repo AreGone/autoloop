@@ -323,7 +323,7 @@ them, and nothing is read back; questions are still answered in QUESTIONS.md or 
 | In the loop's files | In Sprintly |
 |---|---|
 | `## M<n>: title` in MILESTONES.md, in order | a workstream: done before the current one, in progress for the current one (verification while its pull request waits), planned after it |
-| a task of PROGRESS.md, `- [ ] T<id> title` | a card `M<n>.T<id>` under the current workstream: `[ ]` planned, `[~]` in progress, `[!]` in progress and marked reopened, `[x]` verification until `verified:` is filled, then done |
+| a task of PROGRESS.md, `- [ ] T<id> title` | a card `M<n>.T<id>` under the current workstream: `[ ]` planned, `[~]` in progress, `[!]` in progress and marked reopened, `[x]` verification until `verified:` is filled, then done. During a task run the task it picks is in progress too, while its mark is still `[ ]` |
 | `STATUS:` and what the wrapper is doing | the loop's status: running (plan, task, verify), blocked (with the open questions), waiting for merge (with the pull request), sleeping (usage limit), stopped, finished |
 | the wrapper being alive | a heartbeat every `SPRINTLY_HEARTBEAT_S` seconds; Sprintly shows the loop as live, or stale once they stop |
 
