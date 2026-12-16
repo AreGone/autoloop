@@ -11,14 +11,16 @@ commits as their checkpoints; a fourth, the judge, answers the questions the
 others raise. The wrapper decides which run comes next from the first three
 lines of `PROGRESS.md` and the task checkboxes; no run is a continued
 session, so each one starts from the project's `CLAUDE.md` and the task
-entry. Runs have no `Agent` or `Workflow` tool: a subagent runs in the
-background, and its report never reaches a run that ended its turn to wait
-for it. For the same reason a run can keep a long command in the foreground:
-the wrapper sets `BASH_MAX_TIMEOUT_MS` to the stage timeout (unless the
-environment already sets it), so a suite that takes an hour runs with an
-explicit `timeout` instead of in the background. The project's prompts
-should say so: a run that starts a command in the background and ends its
-turn sits idle until `STAGE_TIMEOUT_S`.
+entry. A run works in the foreground only, because nothing wakes a run that
+ended its turn to wait: it has no `Agent` or `Workflow` tool (a subagent runs
+in the background), none of the tools that wait for a later turn (`Monitor`,
+`ScheduleWakeup`, `CronCreate`, `RemoteTrigger`; `RUN_DISALLOWED_TOOLS`), and
+the Bash tool's background mode is off (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`).
+In exchange a run can keep a long command in the foreground: the wrapper sets
+`BASH_MAX_TIMEOUT_MS` to the stage timeout (unless the environment already
+sets it), so a suite that takes an hour runs with an explicit `timeout`.
+Every run is told so on top of its prompt, by `prompts/run.md` (the core's,
+or the project's file of that name).
 
 ```text
 kickoff.sh loop
@@ -67,10 +69,22 @@ kickoff.sh loop
   ├── [!] or [ ] or [~] task -> task run    (TASK_MODEL or the task's model: line, prompts/task.md)
   └── all verified           -> plan run runs the milestone acceptance
 usage limit  -> sleep until reset (or default, doubling); exit 4 when longer than LIMIT_NOTIFY_HOURS
-iteration cap -> after MAX_ITERATIONS stages of one milestone (the count starts again when the wrapper starts
-                the next milestone, and at every start of the wrapper) the wrapper exits 0: STATUS RUNNING becomes STOPPED with a Log
+iteration cap -> after MAX_ITERATIONS stages in a row that verified no task (the count starts again with every
+                task verified, with the next milestone and at every start of the wrapper) the wrapper exits 0: STATUS RUNNING becomes STOPPED with a Log
                 line (committed, Telegram), so PROGRESS.md and the hourly report show the loop is down; the
                 next start sets RUNNING and continues. BLOCKED and MILESTONE_DONE are left as they are
+held tasks   -> with BLOCK_SCOPE=task: a question the judge passes to the owner with "Holds: T1.2 T1.3" holds those
+                tasks only: STATUS goes back to RUNNING, the owner gets the question, every run is told to leave
+                the held tasks alone and the loop works on the others; the chat is read before every run, and
+                an answer frees its tasks. When only held tasks are left the loop waits for the owner (stage
+                "held"). "Holds: all", or no Holds: line, blocks the loop as before
+pre-verify   -> with PRE_VERIFY: before a verify run the wrapper runs that command itself on the task marked
+                done; red reopens the task ([!], the output's last lines as its notes) without a verify run,
+                at most PRE_VERIFY_LIMIT times a task; green is told to the verify run
+escalation   -> with REOPEN_ESCALATE_AFTER=<n>: a task with n "Reopen T<id>" commits is implemented by
+                ESCALATE_MODEL from then on (a task's own model: line wins)
+gate         -> with GATE_EVERY=<n>: LOCAL_GATE runs after every n verified tasks of a milestone, between two
+                runs; red adds the task "Make the gate green" before the first open task
 no progress  -> after NO_PROGRESS_LIMIT runs without a commit: STATUS BLOCKED with a question that names
                 the last result file and quotes what that run said (RUN_REASON_CHARS, 700); the
                 Telegram message carries the same quote; the judge reads it first, then the owner;
@@ -82,7 +96,9 @@ orphan field -> a task field outside a task or repeated within one. Left by the 
 Dependabot   -> its pull requests on the base branch are looked at before every run and on every poll while
                 a milestone's pull request waits: a green, mergeable one is merged (DEPENDABOT_MERGE: squash
                 by default; report only tells the owner) and the base branch merged into the milestone branch,
-                pushed when the milestone's pull request is open; a red one goes to the judge once per head
+                pushed when the milestone's pull request is open; on a red one the project's DEPENDABOT_FIX command, when set, runs first
+                in a checkout of its head and what it changes (paired pins, the documents that state a version) is pushed to
+                Dependabot's branch, once per head commit; a red one it does not help goes to the judge once per head
                 commit (DEPENDABOT_TRIAGE=judge, prompts/dependabot.md): flaky has its failed jobs run again
                 once, broken or unclear is told to the owner with the judge's reason or, with
                 DEPENDABOT_RED=task, becomes the first open task of the milestone (the run finds the cause
@@ -251,6 +267,63 @@ task a red check gets; green is remembered for that state of the code.
 
 `DEPENDABOT_RED=task`: see "Models and runs" above.
 
+## Fewer reopened tasks, and a gate that fails early
+
+A reopened task costs two more runs, and a milestone whose tasks each passed
+alone can still fail as a whole. Five settings, each off by default:
+
+`BLOCK_SCOPE=task`: the judge prompt gains `prompts/judge-hold.md`. For each
+question it passes to the owner the judge writes, under its `Judge:` line,
+`Holds: <task ids>` (the open tasks that cannot be done rightly without the
+answer) or `Holds: all`. When every open question names tasks and a task or a
+verification is left that none of them holds, the wrapper sets `STATUS:
+RUNNING` with a Log line, sends the questions not sent before, and goes on.
+The held tasks are passed over by `progress.py` and by the runs (the run's
+rules name them) until `qa.py` records the answer. The planning run is not
+started while a held task is open, so a milestone is never called done
+around a question. `Holds:` is read only for a question the judge passed: a
+run cannot hold tasks by itself.
+
+`PRE_VERIFY=<command>`: a check without a model, run by the wrapper on a
+task marked done, before the verify run. It is for what needs no judgement,
+such as the lint gate. Red reopens the task and the next run is the
+implementer's; the log is `log/pre-verify-<task>-<sha>.log`. Green is kept
+for the commit and told to the verify run, so the command does not run
+twice.
+
+`REOPEN_ESCALATE_AFTER=<n>` with `ESCALATE_MODEL` (default `PLAN_MODEL`,
+must be Fable or Opus): the implementation run of a task that was reopened n
+times uses that model.
+
+`GATE_EVERY=<n>`: `LOCAL_GATE` runs after every n verified tasks, between two
+runs, on a clean working tree. Red adds the task "Make the gate green: the
+local gate failed on <sha> after <n> verified tasks", placed first, with the
+failed make targets in its acceptance; these tasks do not count against
+`CI_REOPEN_LIMIT`. Green is the green of `LOCAL_GATE_BEFORE_PR` too, so an
+unchanged head is not gated again at the milestone's end.
+
+`HOST_LOCK=<file>`: the loops of one machine name the same file. The gates
+take it (`flock`), and so does everything a project starts through
+`core/heavy.sh <command>`, which a project puts in front of its heaviest
+suites; the runs find the file in `AUTOLOOP_HOST_LOCK`. Outside a loop, and
+where `flock` is missing, `heavy.sh` just runs the command. A lock still held
+after `HOST_LOCK_WAIT_S` seconds is given up on and the command runs without
+it.
+
+What the prompts of a project add to this is theirs to write: the
+implementer checking its own work against the verifier's list before it marks
+a task done, and a verifier that corrects a wrong word in a document itself
+instead of reopening the task for it.
+
+## The loop's figures
+
+`metrics.py line` prints the loop's indicators over the last 24 hours
+(`--hours` for another window) from `log/kickoff.log` and the commits of the
+branch: tasks verified and the share that were never reopened, reopens, runs
+and their hours, runs that hit the stage timeout, red gates and checks, hours
+spent waiting for the owner's answers, hours down. The hourly status report
+carries the line; `metrics.py json` gives the same figures to a script.
+
 ## The staging: the services while the loop runs
 
 With `STAGING_UP` set in `autoloop.env`, the wrapper keeps the project's
@@ -262,7 +335,10 @@ or a dev server such as `PORT=$STAGING_PORT_WEB npm run dev` (in single
 quotes in `autoloop.env`, so that the port is read when the command runs).
 It runs when the loop starts and again after every run that made a commit,
 and the staging follows the branch's head while a milestone's pull request
-waits for its merge. Each name in `STAGING_SERVICES` (`web api`) gets a
+waits for its merge. With `STAGING_MIN_INTERVAL_S` a refresh between two runs
+waits until that long after the last one, so that a rebuild does not stand
+between every two runs; a loop that starts to wait (an answer, a pull
+request) refreshes at once. Each name in `STAGING_SERVICES` (`web api`) gets a
 free port, the first at or above `STAGING_PORT_BASE` (42000) that nothing on
 the host listens on, which `STAGING_UP` finds in `STAGING_PORT_<NAME>`
 (upper case, `-` as `_`): a compose file maps it with
@@ -312,7 +388,8 @@ not checked early; for a `STAGING_UP` that keeps running it starts after
 `STAGING_READY_S`. The next `STAGING_UP` waits up to `STAGING_CHECK_S`
 seconds (900) for it to finish instead of stopping it, and stops it only
 past that; its result (`staging check at <sha> passed` or `failed (exit
-<n>)`) is a line in `kickoff.log`. A check chained onto `STAGING_UP` with
+<n>)`) is a line in `kickoff.log`, and you are told over Telegram when it
+starts to fail and when it passes again. A check chained onto `STAGING_UP` with
 `&&` is part of the service and is stopped by the next commit's refresh;
 put it here instead.
 
@@ -453,10 +530,14 @@ defined.
 | `kickoff.sh` | the loop: settings, stage choice, invocation, the judge, usage-limit wait, no-progress guard, branch; sources `lib/` |
 | `lib/milestone.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh`, `lib/agent_tools.sh` | the milestone's files and pull request; the checks of the pull request and the fix task; Dependabot's pull requests; the staging; the agent tools |
 | `telegram.sh` | `send <text>`, `status`, `status-text`, `photo`, `video`, `file`; silent no-op without a token |
-| `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping, `provisional`, `poll` and `carry` for provisional answers |
+| `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping, `provisional`, `poll` and `carry` for provisional answers, `holds` for the tasks the open questions hold |
 | `add_task.py` | writes a task of the wrapper's own into PROGRESS.md: a red Dependabot pull request, an overruled provisional answer |
-| `ci_task.py` | writes the "Make CI green" task into PROGRESS.md when a pull request check fails; its acceptance is `CI_FIX_ACCEPTANCE` and then the innermost failed make target of each failed job |
-| `progress.py` | reads PROGRESS.md for the wrapper and the status report: a header field, the task counts, the next stage, a task field outside a task, the next task's model |
+| `ci_task.py` | writes the "Make CI green" task into PROGRESS.md when a pull request check fails, and the "Make the gate green" task of a red gate during the milestone; its acceptance is `CI_FIX_ACCEPTANCE` and then the innermost failed make target of each failed job |
+| `progress.py` | reads PROGRESS.md for the wrapper and the status report: a header field, the task counts, the next stage, a task field outside a task, the next task's id and model, the tasks verified; passes over held tasks; reopens a task for the wrapper |
+| `metrics.py` | the loop's indicators over the last hours, from `log/kickoff.log` and the branch's commits: `line` for the status report, `json` |
+| `heavy.sh` | runs a command under the lock the loops of one machine share (`AUTOLOOP_HOST_LOCK`); without a lock it just runs it |
+| `prompts/run.md` | what every run is told on top of its prompt: work in the foreground; a project's `prompts/run.md` replaces it |
+| `prompts/judge-hold.md` | appended to the judge's prompt with `BLOCK_SCOPE=task`: which tasks a question it passes holds; a project's file of that name replaces it |
 | `sprintly.py` | reports the loop to Sprintly, one way: `sync` (the roadmap, the current milestone's tasks, the open questions, the loop's status), `heartbeat` and `beat` (still running), `stopped`, `backfill` (the archived milestones' tasks, once), `check` and `snapshot` (print, send nothing); does nothing without `SPRINTLY_URL` and `SPRINTLY_TOKEN` |
 | `result.py` | reads a run's JSON result file for the wrapper: its text, the one-line reason, the outcome (ok, usage limit with the reset time, not logged in, error) and a triage run's verdict |
 | `prompts/judge.md` | the judge's prompt; a project's `prompts/judge.md` replaces it |

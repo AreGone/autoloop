@@ -105,6 +105,52 @@ dependabot_triage() {
 }
 
 #######################################
+# The project's own repair of a Dependabot pull request (DEPENDABOT_FIX), once per head commit: what the
+# project keeps in step with its dependency files (paired pins, the documents that state a version) is not
+# Dependabot's to know, so such a pull request is red by construction. The command runs in a checkout of
+# the pull request's head (a temporary worktree under log/); what it changes in tracked files is committed
+# and pushed to Dependabot's branch, the checks run again, and a green head is merged like any other. It
+# never merges and never touches the milestone branch.
+# Arguments:
+#   The pull request number, its head sha, its title, its url.
+# Returns:
+#   0 a commit was pushed (the new head is looked at next), 1 nothing was pushed.
+#######################################
+dependabot_fix() {
+  local number="$1" sha="$2" title="$3" url="$4" branch tree rc=0 pushed=0
+  [[ -n "${DEPENDABOT_FIX:-}" ]] || return 1
+  if grep -qxF "${number} ${sha} fix" "${LOG_DIR}/dependabot-seen" 2>/dev/null; then
+    return 1
+  fi
+  echo "${number} ${sha} fix" >> "${LOG_DIR}/dependabot-seen"
+  branch="$(gh pr view "${number}" --json headRefName --jq .headRefName 2>/dev/null || true)"
+  [[ -n "${branch}" ]] || return 1
+  git fetch -q "${GIT_REMOTE}" "${branch}" >> "${RUN_LOG}" 2>&1 || return 1
+  [[ "$(git rev-parse FETCH_HEAD)" == "${sha}" ]] || return 1
+  tree="${LOG_DIR}/dependabot-fix-${number}"
+  git worktree remove --force "${tree}" >> "${RUN_LOG}" 2>&1 || true
+  rm -rf "${tree}"
+  git worktree add -q --detach "${tree}" "${sha}" >> "${RUN_LOG}" 2>&1 || return 1
+  # In a subshell: the command runs in the worktree, the wrapper stays where it is.
+  ( echo "# DEPENDABOT_FIX on #${number} at ${sha:0:7}: ${DEPENDABOT_FIX}"
+    cd "${tree}" && timeout "${DEPENDABOT_FIX_TIMEOUT_S:-900}" bash -c "${DEPENDABOT_FIX}" ) \
+    > "${LOG_DIR}/dependabot-fix-${number}-${sha:0:7}.log" 2>&1 < /dev/null || rc=$?
+  if (( rc == 0 )) && ! git -C "${tree}" diff --quiet; then
+    if git -C "${tree}" commit -q -a -m "Bring what the project keeps in step with its dependencies up to date for: ${title}" >> "${RUN_LOG}" 2>&1 \
+      && git -C "${tree}" push -q "${GIT_REMOTE}" "HEAD:refs/heads/${branch}" >> "${RUN_LOG}" 2>&1; then
+      pushed=1
+    fi
+  fi
+  git worktree remove --force "${tree}" >> "${RUN_LOG}" 2>&1 || true
+  if (( pushed )); then
+    log "Dependabot #${number} at ${sha:0:7}: DEPENDABOT_FIX changed files; pushed to ${branch}, its checks run again"
+    return 0
+  fi
+  (( rc == 0 )) || log "Dependabot #${number} at ${sha:0:7}: DEPENDABOT_FIX exited ${rc} (${LOG_DIR}/dependabot-fix-${number}-${sha:0:7}.log)"
+  return 1
+}
+
+#######################################
 # A red Dependabot pull request, looked at once per head commit. Checks GitHub refused to start
 # for billing say nothing about the update and are told as such. Otherwise the judge triages it
 # (DEPENDABOT_TRIAGE=judge): "flaky" runs the failed jobs again, once per head commit, and the next
@@ -131,6 +177,9 @@ dependabot_red() {
   if billing_refused "${failing}"; then
     dependabot_tell "${number}" "${sha}" billing \
       "GitHub did not start check ${names} on ${what} (billing or spending limit), so nothing is known about ${sha:0:7}; it is left to you. ${url}"
+    return 0
+  fi
+  if dependabot_fix "${number}" "${sha}" "${title}" "${url}"; then
     return 0
   fi
   if [[ "${DEPENDABOT_TRIAGE}" == "judge" ]]; then

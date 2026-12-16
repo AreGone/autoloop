@@ -190,8 +190,17 @@ staging_check_reap() {
   wait "${pid}" 2>/dev/null || rc=$?
   if (( rc == 0 )); then
     log "staging check at ${staging_check_head:0:7} passed"
+    if [[ "${staging_check_state:-}" == "failed" ]]; then
+      notify "autoloop: the staging check passes again at ${staging_check_head:0:7}."
+    fi
+    staging_check_state="passed"
   else
     log "staging check at ${staging_check_head:0:7} failed (exit ${rc}); see ${STAGING_LOG}"
+    # Told when it starts to fail, not on every commit while it stays red.
+    if [[ "${staging_check_state:-}" != "failed" ]]; then
+      notify "autoloop: the staging check FAILS at ${staging_check_head:0:7} (exit ${rc}): ${STAGING_CHECK}. Its output is in ${AUTOLOOP_REL}/log/staging.log; you hear again when it passes."
+    fi
+    staging_check_state="failed"
   fi
   return 0
 }
@@ -235,6 +244,7 @@ staging_up() {
   staging_check_finish
   staging_kill_up
   staging_head="$(git rev-parse HEAD)"
+  staging_at="$(date +%s)"
   echo "# $(date -u +%Y-%m-%dT%H:%M:%SZ) up at ${staging_head:0:7}: ${STAGING_UP}" >> "${STAGING_LOG}"
   command -v setsid >/dev/null 2>&1 && setsid=setsid
   # shellcheck disable=SC2086
@@ -291,11 +301,19 @@ staging_start() {
 #######################################
 # After a commit: STAGING_UP again, so that the staging shows HEAD. The owner hears of it when the
 # state changed since the last message (a service stopped answering or answers again, STAGING_UP
-# failed), not on every commit; every refresh is a line in kickoff.log.
+# failed), not on every commit; every refresh is a line in kickoff.log. With STAGING_MIN_INTERVAL_S
+# a refresh between two runs waits until that long after the last one, so that a rebuild does not
+# stand between every two runs; "now" (the loop starts to wait) refreshes whatever the interval.
+# Arguments:
+#   "now" to refresh without regard to STAGING_MIN_INTERVAL_S (optional).
 #######################################
 staging_sync() {
   [[ -z "${STAGING_CHECK}" ]] || staging_check_reap || true
   [[ -n "${staging_head:-}" && "$(git rev-parse HEAD)" != "${staging_head}" ]] || return 0
+  if [[ "${1:-}" != "now" ]] && (( ${STAGING_MIN_INTERVAL_S:-0} > 0 )) \
+    && (( $(date +%s) - ${staging_at:-0} < STAGING_MIN_INTERVAL_S )); then
+    return 0
+  fi
   staging_up || true
   log "staging refreshed at ${staging_head:0:7}: ${staging_state}"
   if [[ "${staging_state}" != "${staging_told}" ]]; then

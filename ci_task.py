@@ -6,6 +6,10 @@ pull request url, the saved failed-log path, the acceptance command.
 The task's acceptance is that command followed by each make target that failed
 in the log, so the verifier re-runs what CI ran, not only the lint gate.
 Prints the new task id.
+
+With an eighth argument, the number of verified tasks, the task is the one of the gate during the milestone
+(GATE_EVERY): the local gate failed between two tasks, there is no pull request yet, and the task is placed
+before the first open task so that it runs next.
 """
 
 import datetime
@@ -74,6 +78,7 @@ def _repo_root(progress: pathlib.Path) -> pathlib.Path:
 def main() -> None:
     """Insert the task before the Log section, set STATUS RUNNING and UPDATED, append a Log line."""
     path, milestone, sha, names, pr_url, logfile, acceptance = sys.argv[1:8]
+    verified = sys.argv[8] if len(sys.argv) > 8 else ""
     lines = pathlib.Path(path).read_text(encoding="utf-8").splitlines()
     major = re.sub(r"\D", "", milestone) or "0"
     task_re = re.compile(r"- \[.\] T" + major + r"\.(\d+)\b")
@@ -106,6 +111,21 @@ def main() -> None:
         "  - verified:",
     ]
 
+    if verified:
+        entry[0] = (
+            f"- [ ] {task_id} Make the gate green: the local gate failed on {sha} after {verified} verified tasks"
+        )
+        entry[1] = "  - files: the code or the tests the failing step ran; the log names them"
+        entry[2] = f"  - reads: the gate's log {logfile}"
+        entry[3] = (
+            f"  - design: The local gate, run by the wrapper after {verified} verified tasks, failed on {sha}: "
+            "tasks that each passed their own acceptance do not pass together. Read the saved log, find the first "
+            "error and the task whose change causes it (git log names the commits since the last green gate), and "
+            "fix the cause there. Do not remove, skip or weaken a step of the gate or a test; a test that fails "
+            "only now and then is named in notes as intermittent with its error, not hidden behind a retry. Run "
+            f"the failed step again and state the result in notes. First error lines: {error_text}"
+        )
+
     log_idx = next(i for i, line in enumerate(lines) if line.startswith("## Log"))
     insert_at = log_idx
     while insert_at > 0 and lines[insert_at - 1].strip() == "":
@@ -113,17 +133,26 @@ def main() -> None:
     if lines[insert_at - 1].strip() == "(none yet: the planning run writes them)":
         del lines[insert_at - 1]
         insert_at -= 1
+    if verified:
+        insert_at = next((i for i, line in enumerate(lines[:insert_at]) if line.startswith("- [ ] T")), insert_at)
     lines[insert_at:insert_at] = entry
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    lines[0] = "STATUS: RUNNING"
+    if not verified:
+        lines[0] = "STATUS: RUNNING"
     for i, line in enumerate(lines[:3]):
         if line.startswith("UPDATED:"):
             lines[i] = f"UPDATED: {now}"
-    lines.append(
-        f"- {now[:10]} wrapper: CI red on the {milestone} pull request (check {names} on {sha}); "
-        f"milestone reopened with {task_id}."
-    )
+    if verified:
+        lines.append(
+            f"- {now[:10]} wrapper: the local gate is red on {sha} after {verified} verified tasks of {milestone}; "
+            f"{task_id} makes it green, placed first."
+        )
+    else:
+        lines.append(
+            f"- {now[:10]} wrapper: CI red on the {milestone} pull request (check {names} on {sha}); "
+            f"milestone reopened with {task_id}."
+        )
     pathlib.Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(task_id)
 

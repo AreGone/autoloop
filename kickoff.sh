@@ -27,14 +27,23 @@
 # the staging (staging.sh) and the aids a run can call (agent_tools.sh); progress.py reads PROGRESS.md and result.py
 # a run's result file for all of them; sprintly.py reports to Sprintly.
 #
+# A run works in the foreground only: the tools that wait in the background are withheld and every run gets
+# prompts/run.md, since nothing wakes a run that ended its turn to wait. With BLOCK_SCOPE=task a question the
+# judge passes to the owner holds only the tasks its "Holds:" line names and the loop goes on with the others.
+# PRE_VERIFY is a command the wrapper runs itself on a task marked done, before the verify run is spent on it;
+# REOPEN_ESCALATE_AFTER moves a task that was reopened that often to ESCALATE_MODEL; GATE_EVERY runs LOCAL_GATE
+# after that many verified tasks, so that what would fail at the milestone's end fails while its cause is fresh.
+# HOST_LOCK is a file the gates (and what a project starts through core/heavy.sh) lock, so that two loops on
+# one machine do not run their heavy suites at once.
+#
 # Usage: core/kickoff.sh [--once] [--dry-run] [--print-stage]
 #   --once         run a single stage and exit (for testing the wrapper)
 #   --dry-run      print the stage and the claude command, run nothing
-#   --print-stage  print the next stage (plan, task, verify, blocked, stopped, bad_progress, ...) and exit
+#   --print-stage  print the next stage (plan, task, verify, blocked, held, stopped, bad_progress, ...) and exit
 #
 # Configuration: <project autoloop dir>/autoloop.env (copy autoloop.env.example;
-# git-ignored). Exit codes: 0 milestone done or iteration cap reached (the cap
-# leaves STATUS STOPPED, which the next start sets back to RUNNING),
+# git-ignored). Exit codes: 0 milestone done or iteration cap reached (MAX_ITERATIONS stages in a row
+# without a task verified; the cap leaves STATUS STOPPED, which the next start sets back to RUNNING),
 # 2 blocked with no answer path (question in QUESTIONS.md, Telegram not
 # configured or no answer within ANSWER_WAIT_S), 3 setup error,
 # 4 usage limit wait longer than LIMIT_NOTIFY_HOURS.
@@ -85,6 +94,25 @@ readonly MILESTONE_MERGE="${MILESTONE_MERGE:-wait}"
 # 1: LOCAL_GATE runs on the finished milestone before its pull request is opened; red reopens the
 # milestone with a fix task, as a red check would, without the round trip through CI.
 readonly LOCAL_GATE_BEFORE_PR="${LOCAL_GATE_BEFORE_PR:-0}"
+# loop: a question the judge passes to the owner stops the loop until it is answered. task: it holds only the
+# tasks its "Holds:" line names (the judge writes it, prompts/judge-hold.md); the loop goes on with the others.
+readonly BLOCK_SCOPE="${BLOCK_SCOPE:-loop}"
+# The tools a run does not get: subagents, and everything that waits in the background for a later turn.
+readonly RUN_DISALLOWED_TOOLS="${RUN_DISALLOWED_TOOLS:-Agent,Workflow,Monitor,ScheduleWakeup,CronCreate,RemoteTrigger}"
+# A command (bash -c, from the repository root) the wrapper runs on a task marked done before the verify run:
+# red reopens the task with the output's last lines, without a verify run, at most PRE_VERIFY_LIMIT times a task.
+readonly PRE_VERIFY="${PRE_VERIFY:-}"
+readonly PRE_VERIFY_TIMEOUT_S="${PRE_VERIFY_TIMEOUT_S:-1800}"
+readonly PRE_VERIFY_LIMIT="${PRE_VERIFY_LIMIT:-2}"
+# A task reopened this many times is implemented by ESCALATE_MODEL from then on; 0: never.
+readonly REOPEN_ESCALATE_AFTER="${REOPEN_ESCALATE_AFTER:-0}"
+readonly ESCALATE_MODEL="${ESCALATE_MODEL:-${PLAN_MODEL}}"
+# LOCAL_GATE also runs after every GATE_EVERY verified tasks of a milestone; red adds a fix task; 0: only at the end.
+readonly GATE_EVERY="${GATE_EVERY:-0}"
+# A lock file shared by the loops of one machine: the gates, and what a project starts through core/heavy.sh,
+# run one at a time (flock), each waiting up to HOST_LOCK_WAIT_S for the lock and then running without it.
+readonly HOST_LOCK="${HOST_LOCK:-}"
+readonly HOST_LOCK_WAIT_S="${HOST_LOCK_WAIT_S:-1800}"
 readonly MERGE_POLL_S="${MERGE_POLL_S:-600}"
 readonly CHECK_POLL_S="${CHECK_POLL_S:-120}"
 readonly CI_REOPEN_LIMIT="${CI_REOPEN_LIMIT:-3}"
@@ -100,6 +128,10 @@ readonly DEPENDABOT_TRIAGE="${DEPENDABOT_TRIAGE:-judge}"
 # What becomes of a red one that running again does not help: report (the owner is told) or task (a task
 # of the current milestone: a run finds the cause and makes the update pass on the milestone branch).
 readonly DEPENDABOT_RED="${DEPENDABOT_RED:-report}"
+# A command (bash -c, in a checkout of the pull request's head) that brings what the project keeps in step with
+# its dependency files up to date: paired pins, the documents that state a version. What it changes is
+# committed and pushed to Dependabot's branch, once per head commit, before anybody judges the red check.
+readonly DEPENDABOT_FIX="${DEPENDABOT_FIX:-}"
 # The project's services while the loop runs (a staging the owner can open): STAGING_UP starts them
 # or brings them up to date with STAGING_PORT_<NAME> set to a free port for every name in
 # STAGING_SERVICES; empty means no staging. STAGING_DOWN stops them when the loop exits.
@@ -114,6 +146,9 @@ readonly STAGING_SERVICES="${STAGING_SERVICES:-}"
 readonly STAGING_PORT_BASE="${STAGING_PORT_BASE:-42000}"
 readonly STAGING_HOST="${STAGING_HOST:-$(hostname 2>/dev/null || echo localhost)}"
 readonly STAGING_READY_S="${STAGING_READY_S:-120}"
+# Between two runs the staging is brought up to date at most this often (seconds; 0: after every commit).
+# A loop that starts to wait (an answer, a pull request) brings it up to date at once.
+readonly STAGING_MIN_INTERVAL_S="${STAGING_MIN_INTERVAL_S:-0}"
 readonly PR_BODY_MAX_CHARS="${PR_BODY_MAX_CHARS:-60000}"
 readonly GIT_REMOTE="${GIT_REMOTE:-origin}"
 readonly BASE_BRANCH="${BASE_BRANCH:-main}"
@@ -301,7 +336,18 @@ repair_progress() {
 #   One word on stdout.
 #######################################
 next_stage() {
-  python3 -I "${HERE}/progress.py" "${PROGRESS}" stage
+  python3 -I "${HERE}/progress.py" "${PROGRESS}" stage --held "$(held_tasks)"
+}
+
+#######################################
+# With BLOCK_SCOPE=task: the tasks the open questions hold (qa.py holds), which no run picks until the owner
+# has answered.
+# Outputs:
+#   The task ids on one line; nothing when no task is held.
+#######################################
+held_tasks() {
+  [[ "${BLOCK_SCOPE}" == "task" ]] || return 0
+  python3 -I "${HERE}/qa.py" holds 2>/dev/null || true
 }
 
 #######################################
@@ -312,9 +358,80 @@ next_stage() {
 #   The model alias on stdout.
 #######################################
 task_model() {
-  local picked
-  picked="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" task-model)"
+  local picked held task_id reopens
+  held="$(held_tasks)"
+  picked="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" task-model --held "${held}")"
+  if [[ -z "${picked}" ]] && (( REOPEN_ESCALATE_AFTER > 0 )); then
+    task_id="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" task-id --held "${held}")"
+    if [[ -n "${task_id}" ]]; then
+      reopens="$(git log --format=%s -E --grep="^Reopen ${task_id//./\\.}:" 2>/dev/null | wc -l)"
+      if (( reopens >= REOPEN_ESCALATE_AFTER )); then
+        log "${task_id} was reopened ${reopens} times: this run uses ${ESCALATE_MODEL}" >&2
+        picked="${ESCALATE_MODEL}"
+      fi
+    fi
+  fi
   echo "${picked:-${TASK_MODEL}}"
+}
+
+#######################################
+# What every run is told on top of its prompt (--append-system-prompt): prompts/run.md (the project's, else
+# the core's: work in the foreground), the tasks held for an open question, and for a verify run that the
+# wrapper's own check passed on this commit.
+# Arguments:
+#   The stage name.
+#######################################
+run_rules() {
+  local stage="$1" held
+  sed "s/@STAGE_MINUTES@/$(( STAGE_TIMEOUT_S / 60 ))/g" "$(prompt_file run)"
+  held="$(held_tasks)"
+  if [[ -n "${held}" ]]; then
+    printf '\nHeld tasks. These tasks of PROGRESS.md wait for the owner'"'"'s answer to an open question of QUESTIONS.md: %s. Do not pick, continue, verify or change them in this run, whatever their mark, and do not build on an answer nobody gave: take the next task the order above gives after them. An open question that holds tasks is no reason to set STATUS: BLOCKED again.\n' "${held}"
+  fi
+  if [[ "${stage}" == "verify" && -n "${PRE_VERIFY}" && "$(cat "${LOG_DIR}/pre-verify-green" 2>/dev/null)" == "$(git rev-parse HEAD)" ]]; then
+    printf '\nThe wrapper ran `%s` on this commit just before this run and it passed. Do not run it again unless a file changed since.\n' "${PRE_VERIFY}"
+  fi
+}
+
+#######################################
+# The wrapper's own check of a task marked done, before a verify run is spent on it (PRE_VERIFY): a command
+# without a model, such as the lint gate. Green is remembered for the commit. Red reopens the task ([!], the
+# output's last lines as its notes), committed, so the next run is the implementer's; after PRE_VERIFY_LIMIT
+# reds of one task the verify run judges it instead.
+# Returns:
+#   0 the verify run goes ahead, 1 the task was reopened.
+#######################################
+pre_verify() {
+  local head task_id file rc=0 reds tail_text
+  [[ -n "${PRE_VERIFY}" ]] || return 0
+  head="$(git rev-parse HEAD)"
+  [[ "$(cat "${LOG_DIR}/pre-verify-green" 2>/dev/null)" != "${head}" ]] || return 0
+  task_id="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" verify-id --held "$(held_tasks)")"
+  [[ -n "${task_id}" ]] || return 0
+  reds="$(grep -cxF "${task_id}" "${LOG_DIR}/pre-verify-red" 2>/dev/null || true)"
+  if (( ${reds:-0} >= PRE_VERIFY_LIMIT )); then
+    return 0
+  fi
+  file="${LOG_DIR}/pre-verify-${task_id}-${head:0:7}.log"
+  # In a subshell, under the host's lock when there is one: the wrapper's own directory does not move.
+  ( echo "# pre-verify: ${PRE_VERIFY}"
+    cd "${REPO_ROOT}" && AUTOLOOP_HOST_LOCK="${HOST_LOCK}" AUTOLOOP_HOST_LOCK_WAIT_S="${HOST_LOCK_WAIT_S}" \
+      timeout "${PRE_VERIFY_TIMEOUT_S}" bash -c "${PRE_VERIFY}" ) > "${file}" 2>&1 < /dev/null || rc=$?
+  if (( rc == 0 )); then
+    echo "${head}" > "${LOG_DIR}/pre-verify-green"
+    log "pre-verify green on ${task_id} at ${head:0:7}"
+    return 0
+  fi
+  echo "${task_id}" >> "${LOG_DIR}/pre-verify-red"
+  tail_text="$(grep -v '^[[:space:]]*$' "${file}" | tail -6 | cut -c1-240 | paste -sd'|' - | sed 's/|/ | /g')"
+  if ! python3 -I "${HERE}/progress.py" "${PROGRESS}" reopen "${task_id}" \
+    "wrapper: \`${PRE_VERIFY}\` failed (exit ${rc}) on ${head:0:7} after the task was marked done, so no verify run was spent. Run it, fix what it reports and mark the task done again; keep what the notes said before in the Log if it still matters. Its output is ${AUTOLOOP_REL}/log/$(basename "${file}"); the last lines: ${tail_text}"; then
+    log "pre-verify red on ${task_id} at ${head:0:7}, but the task could not be reopened; the verify run judges it"
+    return 0
+  fi
+  git add PROGRESS.md && git commit -q -m "Reopen ${task_id}: the wrapper's check failed before the verify run" || true
+  log "pre-verify red on ${task_id} at ${head:0:7} (exit ${rc}); reopened without a verify run (${file})"
+  return 1
 }
 
 #######################################
@@ -331,17 +448,21 @@ invoke() {
   out_file="${LOG_DIR}/${stamp}-${stage}.json"
   prompt="$(cat "${prompt_file}")"
   # No subagents: they run in the background, and a run that ends its turn to wait for one never hears back.
+  # No subagents and no tool that waits in the background: a run that ends its turn to wait never hears back.
   local -a cmd=("${CLAUDE_BIN}" -p "${prompt}" --model "${model}" --max-turns "${max_turns}"
-    --disallowedTools "Agent,Workflow")
-  local run_path="${PATH}"
+    --disallowedTools "${RUN_DISALLOWED_TOOLS}")
+  local run_path="${PATH}" rules
+  rules="$(run_rules "${stage}")"
   if ! (( dry_run )); then
     agent_tools_args
     if (( ${#AGENT_TOOL_ARGS[@]} )); then
-      cmd+=("${AGENT_TOOL_ARGS[@]}")
+      # --allowedTools <tools> --append-system-prompt <text>: the text joins the run's rules in one argument.
+      cmd+=("${AGENT_TOOL_ARGS[0]}" "${AGENT_TOOL_ARGS[1]}")
+      rules+=$'\n\n'"${AGENT_TOOL_ARGS[3]}"
       run_path="${AGENT_TOOLS_BIN}:${PATH}"
     fi
   fi
-  cmd+=(--output-format json --permission-mode "${PERMISSION_MODE}")
+  cmd+=(--append-system-prompt "${rules}" --output-format json --permission-mode "${PERMISSION_MODE}")
   if (( dry_run )); then
     log "dry-run ${stage}: ${cmd[*]:0:1} -p <${prompt_file}> --model ${model} --max-turns ${max_turns}"
     return 0
@@ -351,6 +472,10 @@ invoke() {
   # ten minutes otherwise), so a long suite need not go to the background, where a run that ends its turn to wait
   # for it sits idle until the stage timeout.
   export BASH_MAX_TIMEOUT_MS="${BASH_MAX_TIMEOUT_MS:-$(( STAGE_TIMEOUT_S * 1000 ))}"
+  # The Bash tool starts nothing in the background and moves no long command there by itself.
+  export CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="${CLAUDE_CODE_DISABLE_BACKGROUND_TASKS:-1}"
+  # What a project starts through core/heavy.sh takes the host's lock (HOST_LOCK), when there is one.
+  export AUTOLOOP_HOST_LOCK="${HOST_LOCK}" AUTOLOOP_HOST_LOCK_WAIT_S="${HOST_LOCK_WAIT_S}"
   local rc=0
   if command -v timeout >/dev/null 2>&1; then
     (cd "${REPO_ROOT}" && PATH="${run_path}" timeout "${STAGE_TIMEOUT_S}" "${cmd[@]}" > "${out_file}" 2>> "${RUN_LOG}") || rc=$?
@@ -402,12 +527,67 @@ wait_for_limit() {
 judge_prompt() {
   local base
   base="$(prompt_file judge)"
-  if [[ "${ANSWER_MODE}" != "provisional" ]]; then
+  if [[ "${ANSWER_MODE}" != "provisional" && "${BLOCK_SCOPE}" != "task" ]]; then
     echo "${base}"
     return
   fi
-  { cat "${base}"; echo; cat "$(prompt_file judge-provisional)"; } > "${LOG_DIR}/judge.prompt.md"
+  {
+    cat "${base}"
+    if [[ "${ANSWER_MODE}" == "provisional" ]]; then echo; cat "$(prompt_file judge-provisional)"; fi
+    # With BLOCK_SCOPE=task prompts/judge-hold.md follows: which tasks a question it passes holds.
+    if [[ "${BLOCK_SCOPE}" == "task" ]]; then echo; cat "$(prompt_file judge-hold)"; fi
+  } > "${LOG_DIR}/judge.prompt.md"
   echo "${LOG_DIR}/judge.prompt.md"
+}
+
+#######################################
+# With BLOCK_SCOPE=task: when every open question holds named tasks only (qa.py holds) and a task or a
+# verification is left that none of them holds, the loop goes on: STATUS RUNNING with a Log line, committed,
+# and the questions not sent before go to the owner. The held tasks are passed over by every run until the
+# answer is recorded (read from the chat before every run).
+# Returns:
+#   0 the loop goes on beside the open questions, 1 it waits for the owner.
+#######################################
+go_on_beside_questions() {
+  local held open stage stamp
+  [[ "${BLOCK_SCOPE}" == "task" ]] || return 1
+  held="$(python3 -I "${HERE}/qa.py" holds 2>/dev/null)" || return 1
+  [[ -n "${held}" ]] || return 1
+  stage="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" stage --assume-running --held "${held}")"
+  [[ "${stage}" == "task" || "${stage}" == "verify" ]] || return 1
+  open="$(python3 -I "${HERE}/qa.py" list --ids)"
+  stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  sed -i.bak -e '1s/^STATUS: .*/STATUS: RUNNING/' -e "s/^UPDATED: .*/UPDATED: ${stamp}/" "${PROGRESS}" && rm -f "${PROGRESS}.bak"
+  printf -- '- %s wrapper: Q%s wait(s) for the owner and hold(s) %s; the loop goes on with the other tasks and comes back to these when the answer is recorded.\n' \
+    "${stamp}" "${open// /, Q}" "${held}" >> "${PROGRESS}"
+  git add PROGRESS.md && git commit -q -m "autoloop: going on beside Q${open// /, Q}; ${held} held" || true
+  log "Q${open// /, Q} wait(s) for the owner and hold(s) ${held}; going on with the other tasks"
+  notify "autoloop: $(progress_field MILESTONE) goes on while Q${open// /, Q} wait(s) for you: only ${held} is held. The question(s) follow; reply \"Q<n> <answer>\" to each."
+  python3 -I "${HERE}/qa.py" send --new || true
+  return 0
+}
+
+#######################################
+# Wait for the owner while every task left is held by an open question: like wait_for_answers, but one answer
+# that frees a task is enough to go on.
+# Returns:
+#   0 a task can be worked on again, 2 Telegram not configured, 3 no answer within ANSWER_WAIT_S.
+#######################################
+wait_for_held() {
+  local deadline left rc
+  deadline=$(( $(date +%s) + ANSWER_WAIT_S ))
+  while true; do
+    left=$(( deadline - $(date +%s) ))
+    (( left > 0 )) || left=0
+    (( left < MERGE_POLL_S )) || left="${MERGE_POLL_S}"
+    rc=0
+    python3 -I "${HERE}/qa.py" wait --timeout "${left}" | sed '/^timeout waiting for answers$/d' || rc=$?
+    [[ "$(next_stage)" == "held" ]] || return 0
+    (( rc == 3 )) || return "${rc}"
+    (( $(date +%s) < deadline )) || return 3
+    follow_base_branch
+    staging_sync now
+  done
 }
 
 #######################################
@@ -432,7 +612,7 @@ proceed_on_proposals() {
 #######################################
 poll_answers() {
   local heard
-  [[ "${ANSWER_MODE}" == "provisional" ]] || return 0
+  [[ "${ANSWER_MODE}" == "provisional" || "${BLOCK_SCOPE}" == "task" ]] || return 0
   heard="$(python3 -I "${HERE}/qa.py" poll 2>> "${RUN_LOG}" | paste -sd';' - || true)"
   [[ -z "${heard}" ]] || log "owner's replies: ${heard}"
 }
@@ -498,7 +678,7 @@ wait_for_answers() {
       return 3
     fi
     follow_base_branch
-    staging_sync
+    staging_sync now
   done
 }
 
@@ -557,6 +737,21 @@ check_settings() {
     wait|squash|merge|rebase) ;;
     *) echo "MILESTONE_MERGE must be wait, squash, merge or rebase, got '${MILESTONE_MERGE}'" >&2; exit 3 ;;
   esac
+  case "${BLOCK_SCOPE}" in
+    loop|task) ;;
+    *) echo "BLOCK_SCOPE must be loop or task, got '${BLOCK_SCOPE}'" >&2; exit 3 ;;
+  esac
+  local number
+  for number in PRE_VERIFY_TIMEOUT_S PRE_VERIFY_LIMIT REOPEN_ESCALATE_AFTER GATE_EVERY HOST_LOCK_WAIT_S STAGING_MIN_INTERVAL_S; do
+    if [[ ! "${!number}" =~ ^[0-9]+$ ]]; then
+      echo "${number} must be a number, got '${!number}'" >&2
+      exit 3
+    fi
+  done
+  if (( REOPEN_ESCALATE_AFTER > 0 )) && [[ ! "${ESCALATE_MODEL,,}" =~ (opus|fable) ]]; then
+    echo "ESCALATE_MODEL must be a Fable or Opus model, got '${ESCALATE_MODEL}'" >&2
+    exit 3
+  fi
   if [[ "${LOCAL_GATE_BEFORE_PR}" != "0" && "${LOCAL_GATE_BEFORE_PR}" != "1" ]]; then
     echo "LOCAL_GATE_BEFORE_PR must be 0 or 1, got '${LOCAL_GATE_BEFORE_PR}'" >&2
     exit 3
@@ -614,7 +809,7 @@ mark_stopped() {
   [[ "$(progress_field STATUS)" == "RUNNING" ]] || return 0
   stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   sed -i.bak -e '1s/^STATUS: .*/STATUS: STOPPED/' -e "s/^UPDATED: .*/UPDATED: ${stamp}/" "${PROGRESS}" && rm -f "${PROGRESS}.bak"
-  printf -- '- %s wrapper: stopped at the iteration cap %s with work left; starting the loop again continues.\n' \
+  printf -- '- %s wrapper: stopped at the iteration cap %s with work left (stages in a row without a task verified); starting the loop again continues.\n' \
     "${stamp}" "${MAX_ITERATIONS}" >> "${PROGRESS}"
   git add PROGRESS.md && git commit -q -m "autoloop: stopped at the iteration cap ${MAX_ITERATIONS}" || true
 }
@@ -654,15 +849,28 @@ main() {
   trap loop_exit EXIT
 
   local iteration=0 no_progress=0 no_commit=0 no_progress_blocks=0 judge_allowed=1 progress_repairs=0 limit_backoff_s="${LIMIT_SLEEP_DEFAULT_S}"
-  local stage head_before progress_before rc=0
+  local stage head_before progress_before rc=0 verified_before unblocked=0
+  verified_before="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" verified-count)"
   while (( iteration < MAX_ITERATIONS )); do
     (( dry_run )) || check_dependabot_prs
     (( dry_run )) || follow_base_branch
     (( dry_run )) || poll_answers
-    staging_sync
     stage="$(next_stage)"
+    # A loop that is about to wait shows its head at once; between two runs STAGING_MIN_INTERVAL_S may hold it back.
+    case "${stage}" in
+      plan|task|verify) staging_sync ;;
+      *) staging_sync now ;;
+    esac
+    if [[ "${stage}" == "task" || "${stage}" == "verify" || "${stage}" == "plan" ]] && ! (( dry_run || once )) && ! gate_every; then
+      continue   # the gate was red: its fix task is the next task
+    fi
+    if [[ "${stage}" == "verify" ]] && ! (( dry_run )) && ! pre_verify; then
+      (( once )) && exit 0
+      continue   # reopened by the wrapper's own check: the implementer runs next
+    fi
     # Sprintly sees the files as the last run left them, and what happens next.
     case "${stage}" in
+      held) sprintly sync --status blocked --stage questions ;;
       blocked) sprintly sync --status blocked --stage questions ;;
       milestone_done) sprintly sync --status waiting_merge --stage "pull request" ;;
       plan|task|verify) sprintly sync --status running --stage "${stage}" ;;
@@ -690,16 +898,46 @@ main() {
           log "no question waits for the owner; resuming on the provisional answers"
           continue
         fi
+        if go_on_beside_questions; then
+          continue
+        fi
+        if [[ -z "$(python3 -I "${HERE}/qa.py" list --ids)" ]] && (( unblocked < 2 )); then
+          # BLOCKED with every question answered (a run answered one and left the status): nothing to wait for.
+          unblocked=$(( unblocked + 1 ))
+          sed -i.bak '1s/^STATUS: .*/STATUS: RUNNING/' "${PROGRESS}" && rm -f "${PROGRESS}.bak"
+          git add PROGRESS.md && git commit -q -m "autoloop: no question is open, STATUS RUNNING again" || true
+          log "STATUS BLOCKED but no question is open; set RUNNING, resuming"
+          continue
+        fi
+        log "waiting for the owner's answers"
         notify "autoloop: BLOCKED on $(progress_field MILESTONE). $(python3 -I "${HERE}/qa.py" list --ids | wc -w) question(s) for you in QUESTIONS.md; they follow. Reply \"Q<n> <answer>\" to each."
         python3 -I "${HERE}/qa.py" send || true
         sprintly heartbeat --status blocked --stage "owner" --detail "Waiting for the owner's answers."
         if wait_for_answers && [[ "$(progress_field STATUS)" == "RUNNING" ]]; then
+          unblocked=0
           log "questions answered over Telegram; resuming"
           notify "autoloop: answers recorded in DECISIONS.md, resuming $(progress_field MILESTONE)"
           continue
         fi
         log "blocked with no answer path (Telegram not configured, no open question, or timeout): fix the files and restart"
         notify "autoloop: still BLOCKED and cannot wait for an answer; see QUESTIONS.md and kickoff.log"
+        exit 2 ;;
+      held)
+        # Every task left is held by a question the owner has not answered (BLOCK_SCOPE=task).
+        log "every task left is held by an open question ($(held_tasks)); waiting for the owner's answers"
+        if (( dry_run || once )); then
+          log "stopping after one stage (--once/--dry-run)"
+          exit 0
+        fi
+        notify "autoloop: $(progress_field MILESTONE) now waits for you: every task left ($(held_tasks)) is held by Q$(python3 -I "${HERE}/qa.py" list --ids | sed 's/ /, Q/g'). Reply \"Q<n> <answer>\"."
+        python3 -I "${HERE}/qa.py" send --new || true
+        sprintly heartbeat --status blocked --stage "owner" --detail "Every task left is held by an open question; waiting for the owner's answers."
+        if wait_for_held; then
+          log "questions answered over Telegram; resuming"
+          continue
+        fi
+        log "held with no answer path (Telegram not configured, or no answer in time): answer in QUESTIONS.md and restart"
+        notify "autoloop: every task left is held and the loop cannot wait for an answer; see QUESTIONS.md and kickoff.log"
         exit 2 ;;
       milestone_done)
         local done_ms next_ms pr_url
@@ -771,6 +1009,11 @@ main() {
       verify) invoke verify "${VERIFY_MODEL}" "$(prompt_file verify)" "${VERIFY_MAX_TURNS}" || rc=$? ;;
     esac
     iteration=$(( iteration + 1 ))
+    # The cap bounds the stages in a row that verified no task: a loop that gets its tasks verified goes on.
+    if [[ "$(python3 -I "${HERE}/progress.py" "${PROGRESS}" verified-count)" != "${verified_before}" ]]; then
+      verified_before="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" verified-count)"
+      iteration=0
+    fi
 
     if (( rc == 75 )); then
       wait_for_limit
@@ -841,7 +1084,7 @@ main() {
   done
   log "iteration cap ${MAX_ITERATIONS} reached"
   mark_stopped
-  notify "autoloop: iteration cap ${MAX_ITERATIONS} reached on $(progress_field MILESTONE), STATUS $(progress_field STATUS): the loop is down, start it again to continue"
+  notify "autoloop: iteration cap reached on $(progress_field MILESTONE): ${MAX_ITERATIONS} stages in a row verified no task. STATUS $(progress_field STATUS): the loop is down; look at the last tasks in PROGRESS.md, then start it again to continue"
 }
 
 main "$@"
