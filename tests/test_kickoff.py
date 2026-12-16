@@ -3050,9 +3050,11 @@ echo '{"is_error": false, "result": "ok"}'
     def test_heavy_commands_run_one_at_a_time_under_the_lock(self):
         lock, trace = self.tmp / "host.lock", self.tmp / "trace"
         step = f"echo start >> {trace}; sleep 1; echo end >> {trace}"
+        # Without the loop's own variables: the suite also runs inside a gate, which holds the host's lock.
+        environ = {k: v for k, v in os.environ.items() if not k.startswith("AUTOLOOP_")}
         first = subprocess.Popen(
             [str(self.loop / "core" / "heavy.sh"), "bash", "-c", step],
-            env={**os.environ, "AUTOLOOP_HOST_LOCK": str(lock)},
+            env={**environ, "AUTOLOOP_HOST_LOCK": str(lock)},
         )
         second = self.heavy("bash", "-c", step, AUTOLOOP_HOST_LOCK=str(lock))
         self.assertEqual((first.wait(), second.returncode), (0, 0))
