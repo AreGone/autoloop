@@ -84,7 +84,7 @@ send_file() {
 #######################################
 status_text() {
   cd "${REPO_ROOT}"
-  local status milestone open prog done_ verifying reopened branch commits since judge dependabot="" staging="" provisional
+  local status milestone open prog done_ verifying reopened branch commits since judge dependabot="" staging="" provisional figures
   status="$(python3 -I "${HERE}/progress.py" PROGRESS.md field STATUS)"
   milestone="$(python3 -I "${HERE}/progress.py" PROGRESS.md field MILESTONE)"
   # The tasks by state, and the done ones whose verified: field is still empty (the verify run is pending on them).
@@ -124,9 +124,12 @@ PY
 )"
     [[ -z "${staging}" ]] || staging="staging: ${staging}"$'\n'
   fi
-  printf 'autoloop %s | %s | %s\nopen %s, in progress %s, reopened %s, done %s (verifying %s)%s\ncommits since the last report:\n%s\njudge:\n%s\n%s%s' \
+  # The loop's indicators over the last 24 hours (metrics.py): throughput, first-pass share, waits.
+  figures="$(python3 -I "${HERE}/metrics.py" line --repo "${REPO_ROOT}" --log "${LOG_DIR}/kickoff.log" 2>/dev/null || true)"
+  [[ -z "${figures}" ]] || figures="${figures}"$'\n'
+  printf 'autoloop %s | %s | %s\nopen %s, in progress %s, reopened %s, done %s (verifying %s)%s\ncommits since the last report:\n%s\njudge:\n%s\n%s%s%s' \
     "${milestone}" "${status}" "${branch}" "${open}" "${prog}" "${reopened}" "${done_}" "${verifying}" \
-    "${dependabot:+; Dependabot PRs open: ${dependabot}}" "${commits:-- none}" "${judge:-- nothing answered or passed}" "${provisional}" "${staging}"
+    "${dependabot:+; Dependabot PRs open: ${dependabot}}" "${commits:-- none}" "${judge:-- nothing answered or passed}" "${provisional}" "${figures}" "${staging}"
 }
 
 #######################################

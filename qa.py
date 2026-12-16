@@ -4,7 +4,11 @@ Usage:
   qa.py list [--ids] [--unjudged] [--provisional]
                                    print the open questions (or only their ids; or only those without a Judge: line;
                                    or, with --provisional, the ones answered provisionally and not yet confirmed)
-  qa.py send                       send every unanswered question in QUESTIONS.md to the chat
+  qa.py send [--new]               send every unanswered question in QUESTIONS.md to the chat; with --new only
+                                   the ones not sent before (their ids are kept in log/questions-sent)
+  qa.py holds                      print the ids of the tasks the open questions hold (their "Holds:" lines);
+                                   exit 1 when an open question holds everything: it has no Judge: line, no
+                                   Holds: line, or "Holds: all"
   qa.py wait [--timeout S]         long-poll the chat until every open question has an answer; record each one
   qa.py wait --from-file F         same, but read answers from a text file (tests; one "Q1 answer" per line)
   qa.py provisional                go ahead on the proposal of every open question the judge marked
@@ -34,6 +38,10 @@ owner has not answered: "Answer: Proceed as proposed: ... (provisional, <date>)"
 in "(provisional)". It counts as an answer, so the loop goes on. The owner confirms it ("Q1 ok", or the button)
 or overrules it ("Q1 <another answer>"): the answer and the row are replaced, and a task is added to PROGRESS.md
 that changes what was built on the proposal (add_task.py); a milestone that was done is reopened for it.
+
+A held task (BLOCK_SCOPE=task in autoloop.env): the judge adds "Holds: T1.2 T1.3" under a question it passes to
+the owner, naming the open tasks that need the answer, or "Holds: all". The loop then goes on with the other
+tasks and comes back to the held ones when the answer is recorded.
 Settings come from <project autoloop dir>/autoloop.env; without a token "send" prints and "wait" exits 2.
 """
 
@@ -82,7 +90,8 @@ CONFIRM_RE = re.compile(
 )
 ACCEPT_TEXT = "the proposed way is accepted"
 PROVISIONAL_MARK = "(provisional,"
-FIELD_RE = re.compile(r"^(context|proposed|answer|judge|options?|cost|impact)\s*:", re.IGNORECASE)
+FIELD_RE = re.compile(r"^(context|proposed|answer|judge|holds|options?|cost|impact)\s*:", re.IGNORECASE)
+SENT_FILE = LOG_DIR / "questions-sent"
 
 
 def load_env() -> dict[str, str]:
@@ -135,6 +144,23 @@ class Question:
                 text = line.split(":", 1)[1].strip()
                 if text:
                     return text
+        return None
+
+    @property
+    def holds(self) -> list[str] | None:
+        """The task ids of the Holds: line; None when the question holds every task.
+
+        It holds every task when the judge has not passed it, when it has no Holds: line, and when the
+        line says "all" or names no task id.
+        """
+        if self.judge_line is None:
+            return None
+        for line in self.body_lines:
+            if line.lower().startswith("holds:"):
+                ids = re.findall(r"\bT\d+(?:\.\d+)*\b", line.split(":", 1)[1])
+                if re.search(r"\ball\b", line.split(":", 1)[1], re.IGNORECASE) or not ids:
+                    return None
+                return ids
         return None
 
     @property
@@ -253,12 +279,20 @@ def tell(env: dict[str, str], text: str, markup: str = "") -> None:
         print(f"telegram (not configured):\n{text}\n")
 
 
-def send(env: dict[str, str]) -> int:
-    """Send every open question, each with its "Accept proposed" button when it has a proposal."""
+def send(env: dict[str, str], only_new: bool = False) -> int:
+    """Send every open question, each with its "Accept proposed" button when it has a proposal.
+
+    With only_new the questions sent before are left out; the ids sent are kept in log/questions-sent.
+    """
     opens = open_questions()
     if not opens:
         print("no open questions")
         return 0
+    sent = set(SENT_FILE.read_text().split()) if SENT_FILE.exists() else set()
+    if only_new:
+        opens = [q for q in opens if q.qid not in sent]
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    SENT_FILE.write_text(" ".join(sorted(sent | {q.qid for q in opens})) + "\n")
     for q in opens:
         tap = ', or tap "Accept proposed"' if q.proposed else ""
         text = (
@@ -617,8 +651,9 @@ def main() -> int:
     """Command line entry."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
-        "command", choices=["send", "wait", "list", "judged", "judge-log", "provisional", "poll", "carry"]
+        "command", choices=["send", "wait", "list", "judged", "judge-log", "provisional", "poll", "carry", "holds"]
     )
+    parser.add_argument("--new", action="store_true", help="send: only the questions not sent before")
     parser.add_argument("--timeout", type=int, default=7 * 24 * 3600)
     parser.add_argument("--from-file")
     parser.add_argument("--ids", action="store_true", help="list: ids only, space separated")
@@ -641,7 +676,11 @@ def main() -> int:
                 print(q.text(), "\n")
         return 0
     if args.command == "send":
-        return send(env)
+        return send(env, args.new)
+    if args.command == "holds":
+        held = [q.holds for q in open_questions()]
+        print(" ".join(dict.fromkeys(task for ids in held if ids for task in ids)))
+        return 1 if any(ids is None for ids in held) else 0
     if args.command == "provisional":
         return provisional(env)
     if args.command == "poll":

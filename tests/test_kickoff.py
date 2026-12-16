@@ -31,6 +31,8 @@ CORE_FILES = (
     "result.py",
     "progress.py",
     "sprintly.py",
+    "heavy.sh",
+    "metrics.py",
 )
 # The PROGRESS.md of the project this core is checked out in, when there is one.
 REAL_PROGRESS = CORE.parent.parent.parent / "PROGRESS.md"
@@ -175,6 +177,7 @@ case "$*" in
     else
       echo OPEN
     fi ;;
+  *"pr view"*"headRefName"*) echo "${FAKE_PR_BRANCH:-}" ;;
   *"pr view"*"headRefOid"*) echo "${FAKE_HEAD:-$(git rev-parse HEAD)}" ;;
   *"pr view"*"url"*) echo "https://example.invalid/pr/1" ;;
   *"pr checks"*)
@@ -337,7 +340,7 @@ class WrapperTest(unittest.TestCase):
         for name in CORE_FILES:
             shutil.copy(CORE / name, core / name)
         shutil.copytree(CORE / "lib", core / "lib")
-        for name in ("judge", "judge-provisional", "dependabot"):
+        for name in ("judge", "judge-provisional", "judge-hold", "dependabot", "run"):
             shutil.copy(CORE / "prompts" / f"{name}.md", core / "prompts" / f"{name}.md")
         (self.loop / "prompts").mkdir()
         for name in ("plan", "task", "verify"):
@@ -882,7 +885,10 @@ echo '{"is_error": false, "result": "ok"}'
         fake = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n' + FAKE_COMMIT.split("\n", 1)[1]
         self.run_loop(fake, "--once")
         args = (self.tmp / "args").read_text().splitlines()
-        self.assertEqual(args[args.index("--disallowedTools") + 1], "Agent,Workflow")
+        denied = args[args.index("--disallowedTools") + 1].split(",")
+        # Nor anything that waits in the background for a turn that never comes.
+        for tool in ("Agent", "Workflow", "Monitor", "ScheduleWakeup"):
+            self.assertIn(tool, denied)
         self.assertTrue(args[args.index("--disallowedTools") + 2].startswith("--"))
 
     def install_fake_agent_tools(self, extract_rc: int = 0) -> Path:
@@ -917,7 +923,8 @@ echo '{"is_error": false, "result": "ok"}'
         self.run_loop(self.fake_recording_args(), "--once")
         args = (self.tmp / "args").read_text()
         self.assertNotIn("--allowedTools", args)
-        self.assertNotIn("--append-system-prompt", args)
+        # Only the run's own rules are appended: no word of a tool that is not there.
+        self.assertNotIn("graphify", args[args.index("--append-system-prompt") + 1])
         self.assertFalse((self.loop / "log" / "agent-tools").exists())
 
     def test_unknown_agent_tool_is_a_setup_error(self):
@@ -2729,6 +2736,472 @@ echo '{"is_error": false, "result": "ok"}'
         result = self.run_loop(None, "--dry-run", **server.env())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(server.requests, [])
+
+    # Working in the foreground
+
+    def test_every_run_is_told_to_work_in_the_foreground(self):
+        fake = (
+            f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n'
+            f'echo "$CLAUDE_CODE_DISABLE_BACKGROUND_TASKS" > "{self.tmp}/background"\n' + FAKE_COMMIT.split("\n", 1)[1]
+        )
+        self.run_loop(fake, "--once", STAGE_TIMEOUT_S="600")
+        text = (self.tmp / "args").read_text()
+        rules = text.split("--append-system-prompt\n", 1)[1]
+        self.assertIn("Run every command\nin the foreground", rules)
+        self.assertIn("up to the whole stage here, 10 minutes", rules)
+        self.assertEqual(text.count("--append-system-prompt"), 1)
+        self.assertEqual((self.tmp / "background").read_text(), "1\n")
+
+    def test_a_project_can_replace_the_rules_of_a_run(self):
+        (self.loop / "prompts" / "run.md").write_text("the project's own rules\n")
+        fake = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n' + FAKE_COMMIT.split("\n", 1)[1]
+        self.run_loop(fake, "--once")
+        args = (self.tmp / "args").read_text().splitlines()
+        self.assertEqual(args[args.index("--append-system-prompt") + 1], "the project's own rules")
+
+    # A question that holds tasks, not the loop
+
+    TWO_TASKS = TASK + TASK.replace("T1.1 First", "T1.2 Second")
+    HOLD_Q = OPEN_Q.replace("Answer:", "Judge: cannot answer: the owner's call (2026-11-01)\nHolds: T1.1\nAnswer:")
+    # The judge passes Q1 and holds T1.1; any later run records its rules and commits.
+    FAKE_JUDGE_HOLDS = """#!/usr/bin/env bash
+echo x >> "$FAKE_COUNT"
+if grep -q '^Answer:$' QUESTIONS.md && ! grep -q '^Judge:' QUESTIONS.md; then
+  sed -i 's/^Answer:$/Judge: cannot answer: the owner decides (2026-11-01)\\nHolds: FAKE_HOLDS\\nAnswer:/' QUESTIONS.md
+  git add QUESTIONS.md && git commit -q -m "Judge: passed Q1"
+else
+  printf '%s\\n' "$@" > "$FAKE_ARGS"
+  git commit -q --allow-empty -m "fake work"
+fi
+echo '{"is_error": false, "result": "ok"}'
+"""
+
+    def block_two_tasks(self, question: str = OPEN_Q) -> None:
+        self.write_progress(BLOCKED_HEADER + self.TWO_TASKS + LOG)
+        (self.repo / "QUESTIONS.md").write_text(QUESTIONS_HEADER + question)
+        git(self.repo, "commit", "-q", "-am", "blocked with Q1")
+
+    def test_held_tasks_are_read_from_the_open_questions(self):
+        self.block_two_tasks(self.HOLD_Q)
+        held = subprocess.run(
+            ["python3", "-I", str(self.loop / "core" / "qa.py"), "holds"], cwd=self.repo, capture_output=True, text=True
+        )
+        self.assertEqual((held.returncode, held.stdout), (0, "T1.1\n"))
+        # No Judge: line, no Holds: line or "all": the question holds everything.
+        for text in (OPEN_Q.replace("Answer:", "Holds: T1.1\nAnswer:"), PASSED_Q, self.HOLD_Q.replace("T1.1", "all")):
+            (self.repo / "QUESTIONS.md").write_text(QUESTIONS_HEADER + text)
+            held = subprocess.run(
+                ["python3", "-I", str(self.loop / "core" / "qa.py"), "holds"],
+                cwd=self.repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual((held.returncode, held.stdout), (1, "\n"), text)
+
+    def test_the_loop_goes_on_with_the_tasks_a_question_does_not_hold(self):
+        self.block_two_tasks()
+        fake = self.FAKE_JUDGE_HOLDS.replace("FAKE_HOLDS", "T1.1")
+        result = self.run_loop(fake, MAX_ITERATIONS="2", BLOCK_SCOPE="task", FAKE_ARGS=str(self.tmp / "args"))
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.calls(), 2)  # the judge, then a task run: nobody was waited for
+        self.assertIn("Q1 wait(s) for the owner and hold(s) T1.1; going on with the other tasks", result.stdout)
+        self.assertIn("autoloop question 1", result.stdout)  # the owner got the question
+        self.assertEqual(self.qa("list", "--ids").stdout.strip(), "1")
+        self.assertIn("autoloop: going on beside Q1; T1.1 held", git(self.repo, "log", "--format=%s"))
+        # The judge was told to name the tasks, and the task run which ones it must leave alone.
+        self.assertIn("Holds: <task ids>", (self.loop / "log" / "judge.prompt.md").read_text())
+        rules = (self.tmp / "args").read_text().split("--append-system-prompt\n", 1)[1]
+        self.assertIn("wait for the owner's answer to an open question of QUESTIONS.md: T1.1.", rules)
+
+    def test_the_whole_loop_waits_for_a_question_that_holds_all(self):
+        self.block_two_tasks()
+        result = self.run_loop(self.FAKE_JUDGE_HOLDS.replace("FAKE_HOLDS", "all"), BLOCK_SCOPE="task")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.calls(), 1)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: BLOCKED"))
+
+    def test_without_block_scope_task_a_holds_line_changes_nothing(self):
+        self.block_two_tasks()
+        result = self.run_loop(self.FAKE_JUDGE_HOLDS.replace("FAKE_HOLDS", "T1.1"))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: BLOCKED"))
+        self.assertFalse((self.loop / "log" / "judge.prompt.md").exists())
+
+    def test_the_loop_waits_when_every_task_left_is_held(self):
+        self.write_progress(HEADER + TASK + LOG)
+        (self.repo / "QUESTIONS.md").write_text(QUESTIONS_HEADER + self.HOLD_Q)
+        git(self.repo, "commit", "-q", "-am", "running beside Q1")
+        self.assertEqual(self.run_loop(None, "--print-stage", BLOCK_SCOPE="task").stdout.strip(), "held")
+        self.assertEqual(self.run_loop(None, "--print-stage").stdout.strip(), "task")
+        result = self.run_loop(FAKE_COMMIT, BLOCK_SCOPE="task")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.calls(), 0)
+        self.assertIn("every task left is held by an open question (T1.1)", result.stdout)
+        self.assertIn("every task left (T1.1) is held by Q1", result.stdout)
+        # The answer frees the task.
+        (self.tmp / "answers").write_text("Q1 use 8080\n")
+        self.qa("wait", "--from-file", str(self.tmp / "answers"))
+        self.assertEqual(self.run_loop(None, "--print-stage", BLOCK_SCOPE="task").stdout.strip(), "task")
+
+    def test_a_held_done_task_is_not_verified_and_the_next_one_is(self):
+        done = TASK.replace("[ ]", "[x]")
+        self.write_progress(HEADER + done + done.replace("T1.1 First", "T1.2 Second") + LOG)
+        (self.repo / "QUESTIONS.md").write_text(QUESTIONS_HEADER + self.HOLD_Q)
+        progress = ["python3", "-I", str(self.loop / "core" / "progress.py"), str(self.repo / "PROGRESS.md")]
+        run = lambda *args: subprocess.run([*progress, *args], capture_output=True, text=True).stdout.strip()  # noqa: E731
+        self.assertEqual(run("verify-id"), "T1.1")
+        self.assertEqual(run("verify-id", "--held", "T1.1"), "T1.2")
+        self.assertEqual(run("stage", "--held", "T1.1"), "verify")
+        self.assertEqual(run("stage", "--held", "T1.1 T1.2"), "held")
+        self.assertEqual(run("verified-count"), "0")
+
+    def test_blocked_with_no_open_question_goes_on(self):
+        # A run answered the question and left STATUS BLOCKED: there is nothing to wait for.
+        self.write_progress(BLOCKED_HEADER + TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "blocked, nothing open")
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="1")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.calls(), 1)
+        self.assertIn("STATUS BLOCKED but no question is open; set RUNNING, resuming", result.stdout)
+
+    # The wrapper's own check before a verify run
+
+    DONE_TASK = TASK.replace("[ ]", "[x]").replace("  - notes:", "  - notes: built it\n    and tested it")
+
+    def test_a_red_pre_verify_reopens_the_task_without_a_verify_run(self):
+        self.write_progress(HEADER + self.DONE_TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "T1.1 done")
+        result = self.run_loop(FAKE_COMMIT, "--once", PRE_VERIFY="echo 'a.py:3: E501 line too long'; exit 1")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.calls(), 0)
+        progress = self.read("PROGRESS.md")
+        self.assertIn("- [!] T1.1 First\n", progress)
+        self.assertRegex(
+            progress, r"  - notes: wrapper: `echo .*` failed \(exit 1\) on \w{7} after the task was marked done"
+        )
+        self.assertIn(
+            "the last lines: # pre-verify: echo 'a.py:3: E501 line too long'; exit 1 | a.py:3: E501", progress
+        )
+        self.assertNotIn("and tested it", progress.split("## Log")[0])
+        self.assertIn("  - verified:\n", progress)
+        self.assertEqual(self.stage(progress), "task")
+        self.assertIn(
+            "Reopen T1.1: the wrapper's check failed before the verify run", git(self.repo, "log", "--format=%s")
+        )
+
+    def test_a_green_pre_verify_lets_the_verify_run_go_and_tells_it(self):
+        self.write_progress(HEADER + self.DONE_TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "T1.1 done")
+        fake = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n' + FAKE_OK.split("\n", 1)[1]
+        result = self.run_loop(fake, "--once", PRE_VERIFY="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 1)
+        self.assertIn("pre-verify green on T1.1", result.stdout)
+        self.assertIn(
+            "The wrapper ran `true` on this commit just before this run and it passed.", (self.tmp / "args").read_text()
+        )
+        # The same commit is not checked twice (the verify run is repeated after a usage limit, say).
+        again = self.run_loop(fake, "--once", PRE_VERIFY="true")
+        self.assertNotIn("pre-verify green", again.stdout)
+
+    def test_pre_verify_gives_up_on_a_task_after_its_limit(self):
+        self.write_progress(HEADER + self.DONE_TASK + LOG)
+        git(self.repo, "commit", "-q", "-am", "T1.1 done")
+        self.run_loop(FAKE_OK, "--once", PRE_VERIFY="false", PRE_VERIFY_LIMIT="1")
+        self.assertEqual(self.calls(), 0)
+        self.write_progress(self.read("PROGRESS.md").replace("- [!] T1.1", "- [x] T1.1"))
+        git(self.repo, "commit", "-q", "-am", "T1.1 done again")
+        result = self.run_loop(FAKE_OK, "--once", PRE_VERIFY="false", PRE_VERIFY_LIMIT="1")
+        self.assertEqual(self.calls(), 1, result.stdout)  # the verifier judges it now
+
+    # A stronger model for a task that keeps coming back
+
+    def model_of_the_next_run(self, **env: str) -> str:
+        fake = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n' + FAKE_COMMIT.split("\n", 1)[1]
+        result = self.run_loop(fake, "--once", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.tmp / "args").read_text().splitlines()
+        return args[args.index("--model") + 1]
+
+    def test_a_task_reopened_twice_goes_to_the_stronger_model(self):
+        self.write_progress(HEADER + TASK.replace("[ ]", "[!]") + LOG)
+        git(self.repo, "commit", "-q", "-am", "Reopen T1.1: the test cannot fail")
+        self.assertEqual(self.model_of_the_next_run(REOPEN_ESCALATE_AFTER="2"), "sonnet")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "Reopen T1.10: another task")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "Reopen T1.1: the README is stale")
+        self.assertEqual(self.model_of_the_next_run(REOPEN_ESCALATE_AFTER="2"), "opus")
+        self.assertEqual(self.model_of_the_next_run(REOPEN_ESCALATE_AFTER="2", ESCALATE_MODEL="fable"), "fable")
+        self.assertEqual(self.model_of_the_next_run(), "sonnet")  # off unless set
+
+    def test_a_task_with_its_own_model_keeps_it(self):
+        self.write_progress(
+            HEADER + TASK.replace("[ ]", "[!]").replace("  - notes:", "  - model: haiku\n  - notes:") + LOG
+        )
+        git(self.repo, "commit", "-q", "-am", "Reopen T1.1: one")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "Reopen T1.1: two")
+        self.assertEqual(self.model_of_the_next_run(REOPEN_ESCALATE_AFTER="1"), "haiku")
+
+    def test_escalate_model_must_be_a_strong_one(self):
+        result = self.run_loop(FAKE_COMMIT, "--once", REOPEN_ESCALATE_AFTER="1", ESCALATE_MODEL="haiku")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("ESCALATE_MODEL must be a Fable or Opus model", result.stderr)
+
+    # The gate during the milestone
+
+    VERIFIED = TASK.replace("[ ]", "[x]").replace("verified:", "verified: ok")
+
+    def test_the_gate_runs_after_every_n_verified_tasks(self):
+        marker = self.tmp / "gate-ran"
+        self.write_progress(HEADER + self.VERIFIED + TASK.replace("T1.1 First", "T1.2 Second") + LOG)
+        git(self.repo, "commit", "-q", "-am", "one verified")
+        gate = {"LOCAL_GATE": f"echo x >> {marker}", "GATE_EVERY": "2"}
+        self.assertEqual(self.call("gate_every", **gate).returncode, 0)
+        self.assertFalse(marker.exists())  # one verified task: not due
+        self.write_progress(
+            HEADER
+            + self.VERIFIED
+            + self.VERIFIED.replace("T1.1 First", "T1.2 Second")
+            + TASK.replace("T1.1", "T1.3")
+            + LOG
+        )
+        git(self.repo, "commit", "-q", "-am", "two verified")
+        result = self.call("gate_every", **gate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("after 2 verified tasks of M1", result.stdout)
+        self.assertEqual(marker.read_text(), "x\n")
+        self.assertEqual(self.call("gate_every", **gate).returncode, 0)
+        self.assertEqual(marker.read_text(), "x\n")  # not again until two more are verified
+        # Green is the gate's green before the pull request too: the same code is not gated twice.
+        self.assertEqual(self.call("gate_before_pr", LOCAL_GATE=f"echo x >> {marker}").returncode, 0)
+        self.assertEqual(marker.read_text(), "x\n")
+        self.assertEqual(self.call("gate_every", LOCAL_GATE=f"echo x >> {marker}").returncode, 0)  # off unless set
+
+    def test_a_red_gate_during_the_milestone_adds_the_fix_task_first(self):
+        self.write_progress(
+            HEADER
+            + self.VERIFIED
+            + TASK.replace("T1.1 First", "T1.2 Second")
+            + TASK.replace("T1.1 First", "T1.3 Third")
+            + LOG
+        )
+        git(self.repo, "commit", "-q", "-am", "one verified")
+        result = self.call(
+            "gate_every", GATE_EVERY="1", LOCAL_GATE="echo 'make: *** [Makefile:4: test-fast] Error 2'; exit 2"
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        progress = self.read("PROGRESS.md")
+        self.assertTrue(progress.startswith("STATUS: RUNNING"))
+        self.assertRegex(
+            progress, r"- \[ \] T1\.4 Make the gate green: the local gate failed on \w{7} after 1 verified tasks\n"
+        )
+        self.assertLess(progress.index("T1.4 Make the gate green"), progress.index("T1.2 Second"))
+        self.assertIn("  - acceptance: `tools/lint/lint.sh && make test-fast`\n", progress)
+        self.assertIn("NOTIFY: autoloop: the gate is RED on M1 after 1 verified tasks", result.stdout)
+        self.assertIn("Add T1.4: the gate is red after 1 verified tasks of M1", git(self.repo, "log", "--format=%s"))
+        # The fix task does not count against the fix tasks of the pull request's checks.
+        self.assertNotIn("Make CI green", progress)
+
+    def test_the_gate_waits_for_a_clean_working_tree(self):
+        self.write_progress(HEADER + self.VERIFIED + LOG)
+        marker = self.tmp / "gate-ran"
+        self.assertEqual(self.call("gate_every", GATE_EVERY="1", LOCAL_GATE=f"echo x >> {marker}").returncode, 0)
+        self.assertFalse(marker.exists())
+
+    # The cap
+
+    def test_the_cap_counts_only_stages_in_a_row_without_a_verified_task(self):
+        # Each run verifies one more task: four runs go through under a cap of two; then two runs verify
+        # nothing and the cap ends the loop.
+        tasks = "".join(TASK.replace("[ ]", "[x]").replace("T1.1 First", f"T1.{n} Task") for n in range(1, 5))
+        self.write_progress(HEADER + tasks + LOG)
+        git(self.repo, "commit", "-q", "-am", "four done")
+        fake = """#!/usr/bin/env bash
+echo x >> "$FAKE_COUNT"
+python3 - <<'PY'
+import pathlib
+p = pathlib.Path("PROGRESS.md")
+p.write_text(p.read_text().replace("  - verified:\\n", "  - verified: ok\\n", 1))
+PY
+git commit -q --allow-empty -am "Verified one"
+echo '{"is_error": false, "result": "ok"}'
+"""
+        result = self.run_loop(fake, MAX_ITERATIONS="2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), 6, result.stdout)
+        self.assertIn("iteration cap reached on M1: 2 stages in a row verified no task", result.stdout)
+
+    # The lock the loops of one machine share
+
+    def heavy(self, *command: str, **env: str) -> subprocess.CompletedProcess:
+        environ = {k: v for k, v in os.environ.items() if not k.startswith("AUTOLOOP_")}
+        return subprocess.run(
+            [str(self.loop / "core" / "heavy.sh"), *command],
+            env={**environ, **env},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_heavy_runs_the_command_as_it_is_without_a_lock(self):
+        result = self.heavy("bash", "-c", "echo out; echo err >&2; exit 7")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (7, "out\n", "err\n"))
+        self.assertEqual(self.heavy().returncode, 2)
+
+    def test_heavy_commands_run_one_at_a_time_under_the_lock(self):
+        lock, trace = self.tmp / "host.lock", self.tmp / "trace"
+        step = f"echo start >> {trace}; sleep 1; echo end >> {trace}"
+        first = subprocess.Popen(
+            [str(self.loop / "core" / "heavy.sh"), "bash", "-c", step],
+            env={**os.environ, "AUTOLOOP_HOST_LOCK": str(lock)},
+        )
+        second = self.heavy("bash", "-c", step, AUTOLOOP_HOST_LOCK=str(lock))
+        self.assertEqual((first.wait(), second.returncode), (0, 0))
+        self.assertEqual(trace.read_text().split(), ["start", "end", "start", "end"])
+        # The command's own status comes back, and a heavy command inside a heavy command does not wait for itself.
+        self.assertEqual(self.heavy("bash", "-c", "exit 3", AUTOLOOP_HOST_LOCK=str(lock)).returncode, 3)
+        nested = self.heavy(
+            str(self.loop / "core" / "heavy.sh"),
+            "echo",
+            "inner",
+            AUTOLOOP_HOST_LOCK=str(lock),
+            AUTOLOOP_HOST_LOCK_WAIT_S="30",
+        )
+        self.assertEqual((nested.returncode, nested.stdout), (0, "inner\n"))
+
+    def test_heavy_runs_without_the_lock_when_it_is_not_freed_in_time(self):
+        lock = self.tmp / "host.lock"
+        holder = subprocess.Popen(["flock", str(lock), "sleep", "5"])
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        time.sleep(0.5)
+        result = self.heavy("echo", "ran", AUTOLOOP_HOST_LOCK=str(lock), AUTOLOOP_HOST_LOCK_WAIT_S="1")
+        self.assertEqual((result.returncode, result.stdout), (0, "ran\n"))
+        self.assertIn("was still held after 1s; running without it", result.stderr)
+
+    def test_the_local_gate_takes_the_hosts_lock(self):
+        lock = self.tmp / "host.lock"
+        result = self.call("run_local_gate", LOCAL_GATE='echo "held=$AUTOLOOP_HOST_LOCK_HELD"', HOST_LOCK=str(lock))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("held=1", Path(result.stdout.strip().splitlines()[-1]).read_text())
+
+    # The staging between two runs
+
+    def test_staging_is_not_refreshed_between_runs_within_the_interval(self):
+        env = self.staging_env(62300, STAGING_READY_S="0")
+        up = 'echo up >> "$FAKE_STAGING"'
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="3", STAGING_UP=up, STAGING_MIN_INTERVAL_S="600", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.staging_lines(), ["up"])  # the start only
+        (self.tmp / "staging").unlink()
+        self.write_progress(self.read("PROGRESS.md").replace("STATUS: STOPPED", "STATUS: RUNNING"))
+        git(self.repo, "commit", "-q", "-am", "running")
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="3", STAGING_UP=up, **env)
+        self.assertEqual(self.staging_lines(), ["up", "up", "up"])  # the start, then after every commit but the last
+
+    def test_the_owner_hears_when_the_staging_check_starts_to_fail_and_when_it_passes_again(self):
+        env = self.staging_env(62400, STAGING_READY_S="0")
+        check = 'echo x >> "$FAKE_STAGING"; [ "$(wc -l < "$FAKE_STAGING")" -ge 3 ]'
+        result = self.run_loop(FAKE_COMMIT, MAX_ITERATIONS="4", STAGING_UP="true", STAGING_CHECK=check, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("autoloop: the staging check FAILS at "), 1)  # two failures, told once
+        self.assertEqual(result.stdout.count("autoloop: the staging check passes again at "), 1)
+
+    # Dependabot's pull request, brought in step by the project's own command
+
+    def dependabot_branch(self) -> str:
+        """A branch of Dependabot on origin that bumps x in requirements.txt; returns its head."""
+        self.add_remote()
+        work = self.tmp / "bot"
+        git(self.tmp, "clone", "-q", "-b", "main", str(self.tmp / "remote.git"), str(work))
+        (work / "PINS.md").write_text("x is pinned at 1\n")
+        git(work, "add", "PINS.md")
+        git(work, "commit", "-q", "-m", "state the pin")
+        git(work, "push", "-q", "origin", "main")
+        git(work, "checkout", "-q", "-b", "dependabot/pip/x-2")
+        (work / "requirements.txt").write_text("x==2\n")
+        git(work, "add", "requirements.txt")
+        git(work, "commit", "-q", "-m", "Bump x from 1 to 2")
+        git(work, "push", "-q", "origin", "dependabot/pip/x-2")
+        return git(work, "rev-parse", "HEAD").strip()
+
+    def test_dependabot_fix_pushes_what_the_project_keeps_in_step(self):
+        sha = self.dependabot_branch()
+        pr = f"12|{sha}|MERGEABLE||false|https://example.invalid/pr/12|Bump x from 1 to 2\n"
+        env = {
+            "FAKE_PRS": pr,
+            "FAKE_PR_CHECKS": RED_CHECK,
+            "FAKE_PR_BRANCH": "dependabot/pip/x-2",
+            "DEPENDABOT_FIX": "sed -i 's/pinned at 1/pinned at 2/' PINS.md",
+        }
+        result = self.call("check_dependabot_prs", **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("DEPENDABOT_FIX changed files; pushed to dependabot/pip/x-2", result.stdout)
+        self.assertNotIn("INVOKE", result.stderr)  # nobody judged a check the project's own command explains
+        remote = self.tmp / "remote.git"
+        self.assertEqual(git(remote, "show", "dependabot/pip/x-2:PINS.md"), "x is pinned at 2\n")
+        self.assertEqual(git(remote, "rev-parse", "dependabot/pip/x-2~1").strip(), sha)
+        self.assertEqual(git(self.repo, "worktree", "list").count("\n"), 1)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        # The same head is not repaired twice: when it is still red, it goes the usual way.
+        again = self.call("check_dependabot_prs", **env, FAKE_RESULT=BREAK)
+        self.assertIn("is RED", again.stdout)
+
+    def test_dependabot_fix_that_changes_nothing_leaves_the_pull_request_to_the_judge(self):
+        sha = self.dependabot_branch()
+        pr = f"12|{sha}|MERGEABLE||false|https://example.invalid/pr/12|Bump x from 1 to 2\n"
+        result = self.call(
+            "check_dependabot_prs",
+            FAKE_PRS=pr,
+            FAKE_PR_CHECKS=RED_CHECK,
+            FAKE_PR_BRANCH="dependabot/pip/x-2",
+            DEPENDABOT_FIX="true",
+            FAKE_RESULT=BREAK,
+        )
+        self.assertIn("INVOKE: dependabot", result.stderr)
+        self.assertIn("is RED", result.stdout)
+        self.assertEqual(git(self.tmp / "remote.git", "rev-parse", "dependabot/pip/x-2").strip(), sha)
+
+    # The loop's indicators
+
+    def test_metrics_line_counts_the_window(self):
+        now = time.time()
+        stamp = lambda ago: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - ago))  # noqa: E731
+        log_dir = self.loop / "log"
+        log_dir.mkdir(exist_ok=True)
+        (log_dir / "kickoff.log").write_text(
+            f"{stamp(90000)} stage task (sonnet, max 80 turns) -> old.json\n"
+            f"{stamp(7200)} stage task (sonnet, max 80 turns) -> a.json\n"
+            f"{stamp(5400)} stage task hit the 1800s timeout\n"
+            f"{stamp(5400)} stage verify (opus, max 80 turns) -> b.json\n"
+            f"{stamp(3600)} waiting for the owner's answers\n"
+            "a line without a stamp\n"
+            f"{stamp(1800)} questions answered over Telegram; resuming\n"
+            f"{stamp(1800)} CI red on M1 (gate on abc1234); reopened with T1.9, log x\n"
+        )
+        for subject in ("Reopen T1.1: the test cannot fail", "Verified T1.1", "Verified T1.2"):
+            git(self.repo, "commit", "-q", "--allow-empty", "-m", subject)
+        result = subprocess.run(
+            ["python3", "-I", str(self.loop / "core" / "metrics.py"), "line", "--repo", str(self.repo)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "AUTOLOOP_DIR": str(self.loop)},
+        )
+        self.assertEqual(
+            result.stdout,
+            "last 24 h: 2 tasks verified, 50% first time, 1 reopened, 2 runs in 1.0 h (1 timed out), "
+            "1 red gate or check, 0.5 h waiting for your answers\n",
+            result.stderr,
+        )
+        self.assertIn("\nlast 24 h: 2 tasks verified, 50% first time", self.telegram("status-text").stdout)
+
+    def test_metrics_on_an_empty_log_are_zeros(self):
+        result = subprocess.run(
+            ["python3", "-I", str(self.loop / "core" / "metrics.py"), "line", "--hours", "1", "--repo", str(self.repo)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "AUTOLOOP_DIR": str(self.loop)},
+        )
+        self.assertEqual(result.stdout, "last 1 h: 0 tasks verified, 0 reopened, 0 runs in 0.0 h\n", result.stderr)
 
 
 if __name__ == "__main__":

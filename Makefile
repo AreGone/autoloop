@@ -4,7 +4,7 @@
 .PHONY: lint test test-docker
 
 lint:
-	shellcheck -x -S warning kickoff.sh telegram.sh lib/*.sh hooks/guard.sh service/install.sh
+	shellcheck -x -S warning kickoff.sh telegram.sh heavy.sh lib/*.sh hooks/guard.sh service/install.sh
 	ruff check .
 	ruff format --check .
 

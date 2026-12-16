@@ -169,9 +169,49 @@ follow_base_branch() {
 run_local_gate() {
   local file rc=0
   file="${LOG_DIR}/local-gate-$(git rev-parse --short HEAD).log"
-  { echo "# local gate: ${LOCAL_GATE}"; timeout "${LOCAL_GATE_TIMEOUT_S:-7200}" bash -c "${LOCAL_GATE}"; } > "${file}" 2>&1 || rc=$?
+  # Under the host's lock when there is one (HOST_LOCK; core/heavy.sh), so that two loops do not gate at once.
+  { echo "# local gate: ${LOCAL_GATE}"
+    AUTOLOOP_HOST_LOCK="${HOST_LOCK:-}" AUTOLOOP_HOST_LOCK_WAIT_S="${HOST_LOCK_WAIT_S:-1800}" \
+      timeout "${LOCAL_GATE_TIMEOUT_S:-7200}" "${HERE}/heavy.sh" bash -c "${LOCAL_GATE}"; } > "${file}" 2>&1 || rc=$?
   echo "${file}"
   return "${rc}"
+}
+
+#######################################
+# The gate during the milestone (GATE_EVERY=<n>): LOCAL_GATE runs after every n verified tasks, between two
+# runs, on a clean working tree, so that what the tasks broke together shows while its cause is a few tasks
+# old and not when the milestone is called done. Green is kept like the gate's before the pull request
+# (log/local-gate-green), so an unchanged head is not gated again there. Red adds a task that makes the gate
+# green, placed before the first open task (ci_task.py), committed and told.
+# Returns:
+#   0 no gate was due or it was green, 1 red: a fix task was added.
+#######################################
+gate_every() {
+  local state="${LOG_DIR}/gate-every" milestone verified last_ms="" last_count=0 head gate_log task_id
+  (( ${GATE_EVERY:-0} > 0 )) || return 0
+  milestone="$(progress_field MILESTONE)"
+  verified="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" verified-count)"
+  if [[ -f "${state}" ]]; then read -r last_ms last_count < "${state}" || true; fi
+  [[ "${last_ms}" == "${milestone}" && "${last_count}" =~ ^[0-9]+$ ]] || last_count=0
+  (( verified - last_count >= GATE_EVERY )) || return 0
+  git diff --quiet && git diff --cached --quiet || return 0
+  echo "${milestone} ${verified}" > "${state}"
+  head="$(git rev-parse HEAD)"
+  log "running the local gate on ${head:0:7} after ${verified} verified tasks of ${milestone}: ${LOCAL_GATE}"
+  if gate_log="$(run_local_gate)"; then
+    echo "${head}" > "${LOG_DIR}/local-gate-green"
+    log "local gate green on ${head:0:7} (${gate_log})"
+    return 0
+  fi
+  task_id="$(python3 -I "${HERE}/ci_task.py" "${PROGRESS}" "${milestone}" "${head:0:7}" local-gate "" "${gate_log}" "${CI_FIX_ACCEPTANCE}" "${verified}")" || {
+    log "local gate red on ${head:0:7} after ${verified} verified tasks, but its fix task could not be written (${gate_log})"
+    notify "autoloop: the gate is RED on ${milestone} after ${verified} verified tasks and the fix task could not be written; see ${gate_log}"
+    return 0
+  }
+  git add PROGRESS.md && git commit -q -m "Add ${task_id}: the gate is red after ${verified} verified tasks of ${milestone}" || true
+  log "local gate red on ${head:0:7} after ${verified} verified tasks; ${task_id} makes it green, log ${gate_log}"
+  notify "autoloop: the gate is RED on ${milestone} after ${verified} verified tasks (commit ${head:0:7}); ${task_id} makes it green before the next task."
+  return 1
 }
 
 #######################################
@@ -292,7 +332,7 @@ wait_for_pr() {
       log "pull request head moved to ${pr_head}; fast-forwarded ${branch} to it"
       head="${pr_head}"
     fi
-    staging_sync
+    staging_sync now
     if [[ "${head}" != "${judged}" ]]; then
       # A new head: its checks are judged afresh and green is told again.
       judged="${head}"
