@@ -21,6 +21,11 @@ import threading
 import time
 import unittest
 
+# The wrapper takes its project from AUTOLOOP_DIR and AUTOLOOP_REPO when they are set. Inherited from the shell
+# of a live loop's checkout they would aim every test wrapper at that checkout, where its fake claude commits.
+for _name in ("AUTOLOOP_DIR", "AUTOLOOP_REPO"):
+    os.environ.pop(_name, None)
+
 CORE = Path(__file__).resolve().parents[1]
 CORE_FILES = (
     "kickoff.sh",
@@ -340,7 +345,7 @@ class WrapperTest(unittest.TestCase):
         for name in CORE_FILES:
             shutil.copy(CORE / name, core / name)
         shutil.copytree(CORE / "lib", core / "lib")
-        for name in ("judge", "judge-provisional", "judge-hold", "dependabot", "run"):
+        for name in ("judge", "judge-provisional", "judge-hold", "dependabot", "run", "rules"):
             shutil.copy(CORE / "prompts" / f"{name}.md", core / "prompts" / f"{name}.md")
         (self.loop / "prompts").mkdir()
         for name in ("plan", "task", "verify"):
@@ -763,7 +768,8 @@ exit "$rc"
             f'#!/usr/bin/env bash\necho "$BASH_MAX_TIMEOUT_MS" > "{self.tmp}/bash_max"\n'
             + FAKE_COMMIT.split("\n", 1)[1]
         )
-        self.run_loop(fake, "--once", STAGE_TIMEOUT_S="70")
+        # Empty counts as not set: a loop's own run has the variable in its environment when it runs this suite.
+        self.run_loop(fake, "--once", STAGE_TIMEOUT_S="70", BASH_MAX_TIMEOUT_MS="")
         self.assertEqual((self.tmp / "bash_max").read_text(), "70000\n")
         self.run_loop(fake, "--once", STAGE_TIMEOUT_S="70", BASH_MAX_TIMEOUT_MS="5")
         self.assertEqual((self.tmp / "bash_max").read_text(), "5\n")
@@ -2758,6 +2764,25 @@ echo '{"is_error": false, "result": "ok"}'
         self.run_loop(fake, "--once")
         args = (self.tmp / "args").read_text().splitlines()
         self.assertEqual(args[args.index("--append-system-prompt") + 1], "the project's own rules")
+        self.assertNotIn("Run every command", "\n".join(args))
+
+    def test_every_run_is_told_the_rules_of_every_project(self):
+        fake = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n' + FAKE_COMMIT.split("\n", 1)[1]
+        self.run_loop(fake, "--once")
+        rules = (self.tmp / "args").read_text().split("--append-system-prompt\n", 1)[1]
+        self.assertIn("Run every command\nin the foreground", rules)
+        self.assertIn("\n\nRules of every project.", rules)
+        self.assertIn("Cheap checks first.", rules)
+        self.assertIn("Argue a worse idea before building it.", rules)
+
+    def test_a_project_cannot_replace_the_rules_of_every_project(self):
+        (self.loop / "prompts" / "run.md").write_text("the project's own rules\n")
+        (self.loop / "prompts" / "rules.md").write_text("no rules here\n")
+        fake = f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > "{self.tmp}/args"\n' + FAKE_COMMIT.split("\n", 1)[1]
+        self.run_loop(fake, "--once")
+        rules = (self.tmp / "args").read_text().split("--append-system-prompt\n", 1)[1]
+        self.assertTrue(rules.startswith("the project's own rules\n\nRules of every project."))
+        self.assertNotIn("no rules here", rules)
 
     # A question that holds tasks, not the loop
 

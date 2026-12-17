@@ -22,6 +22,19 @@ sets it), so a suite that takes an hour runs with an explicit `timeout`.
 Every run is told so on top of its prompt, by `prompts/run.md` (the core's,
 or the project's file of that name).
 
+Every run is also told the rules of every project, `prompts/rules.md`, which
+no project file replaces. Cheap checks first: CI and the local gate are
+ordered by cost, the short checks in a job that ends early and the long ones
+after it or, where each job has its own machine, beside it, because a pull
+request's check turns red only when its whole job has ended and the loop acts
+on the first red check; the planning run adds a task when the workflow is out
+of this order, and the verification run reopens a task that put a long check
+before shorter ones. Argue a worse idea before building it: a run that is
+asked for something that breaks a rule, costs clearly more than another way
+or would not do what it is meant to do writes a question with the evidence
+and the better approach, which holds only the tasks concerned; the owner
+decides, and an idea the owner keeps is built as asked and not argued again.
+
 ```text
 kickoff.sh loop
   ├── STATUS BLOCKED         -> judge run (JUDGE_MODEL, prompts/judge.md): answers each open question
@@ -168,8 +181,11 @@ id one above the highest in the file and never reused (a new milestone's
 file keeps the highest id of the questions that left it in a `Last id used:
 Q<n>` line, which counts as in the file);
 `DECISIONS.md` with a `## 3. Process` heading, before which answers are
-recorded as table rows; `HISTORY.md`; a `CLAUDE.md` the runs start from; a
-lint gate the task prompt names; `gh` logged in for pull requests.
+recorded as table rows; `HISTORY.md`; a `CLAUDE.md` the runs start from,
+which states the two rules of `prompts/rules.md` in the project's own words
+so that they also hold in a session outside the loop; a CI workflow and a
+gate ordered as the first of them says; a lint gate the task prompt names;
+`gh` logged in for pull requests.
 
 ## Models and runs
 
@@ -537,6 +553,7 @@ defined.
 | `metrics.py` | the loop's indicators over the last hours, from `log/kickoff.log` and the branch's commits: `line` for the status report, `json` |
 | `heavy.sh` | runs a command under the lock the loops of one machine share (`AUTOLOOP_HOST_LOCK`); without a lock it just runs it |
 | `prompts/run.md` | what every run is told on top of its prompt: work in the foreground; a project's `prompts/run.md` replaces it |
+| `prompts/rules.md` | the rules of every project, told to every run after `prompts/run.md`: cheap checks first, argue a worse idea before building it; always the core's |
 | `prompts/judge-hold.md` | appended to the judge's prompt with `BLOCK_SCOPE=task`: which tasks a question it passes holds; a project's file of that name replaces it |
 | `sprintly.py` | reports the loop to Sprintly, one way: `sync` (the roadmap, the current milestone's tasks, the open questions, the loop's status), `heartbeat` and `beat` (still running), `stopped`, `backfill` (the archived milestones' tasks, once), `check` and `snapshot` (print, send nothing); does nothing without `SPRINTLY_URL` and `SPRINTLY_TOKEN` |
 | `result.py` | reads a run's JSON result file for the wrapper: its text, the one-line reason, the outcome (ok, usage limit with the reset time, not logged in, error) and a triage run's verdict |
