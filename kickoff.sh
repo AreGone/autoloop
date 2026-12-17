@@ -376,14 +376,17 @@ task_model() {
 
 #######################################
 # What every run is told on top of its prompt (--append-system-prompt): prompts/run.md (the project's, else
-# the core's: work in the foreground), the tasks held for an open question, and for a verify run that the
-# wrapper's own check passed on this commit.
+# the core's: work in the foreground), the core's prompts/rules.md (the rules of every project: cheap checks
+# first, argue a worse idea; no project file replaces it), the tasks held for an open question, and for a
+# verify run that the wrapper's own check passed on this commit.
 # Arguments:
 #   The stage name.
 #######################################
 run_rules() {
   local stage="$1" held
   sed "s/@STAGE_MINUTES@/$(( STAGE_TIMEOUT_S / 60 ))/g" "$(prompt_file run)"
+  printf '\n'
+  cat "${HERE}/prompts/rules.md"
   held="$(held_tasks)"
   if [[ -n "${held}" ]]; then
     printf '\nHeld tasks. These tasks of PROGRESS.md wait for the owner'"'"'s answer to an open question of QUESTIONS.md: %s. Do not pick, continue, verify or change them in this run, whatever their mark, and do not build on an answer nobody gave: take the next task the order above gives after them. An open question that holds tasks is no reason to set STATUS: BLOCKED again.\n' "${held}"
