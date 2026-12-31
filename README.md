@@ -283,6 +283,75 @@ task a red check gets; green is remembered for that state of the code.
 
 `DEPENDABOT_RED=task`: see "Models and runs" above.
 
+## Several loops on one project
+
+With `BOARD_BRANCH` set (`autoloop-communicate`), loops on different
+machines, or in different checkouts, build different milestones of one
+project. Empty, the default, means this loop is the only one, and nothing
+below happens.
+
+The board is that branch of the project's own remote: an orphan branch,
+never merged, with one file for each claimed milestone (`claims/M22`: the
+loop's name, when it was last seen, its question numbers). Only the wrapper
+writes it (`board.py`), in a clone of its own under `log/board`; no run sees
+it. Name it so that no workflow of the project starts on it: a workflow on
+`autoloop/**` does not match `autoloop-communicate`.
+
+**Claims.** A loop claims a milestone before it builds it. When two loops
+push a claim at once, git refuses one of them, and that loop chooses again.
+It takes the first milestone of the base branch's MILESTONES.md, in file
+order, that is not finished (no archive on the base branch), not claimed,
+and whose dependencies are finished. A line of its own in the milestone's
+section names them:
+
+```markdown
+## M32: camera findings on the tablet
+
+depends: M17
+```
+
+`depends: none` is allowed. A milestone without the line, or with one that
+is not a plain list of ids, depends on every milestone before it, so
+without any such line the loops never run side by side. When none is free
+the loop says so once and asks again every `MERGE_POLL_S`; when none is
+left to claim it exits. The claim goes away once the milestone is merged.
+
+**A loop that is gone.** Every loop refreshes its claim each
+`BOARD_BEAT_S` seconds, also during a long run or a usage limit. A claim
+silent for `BOARD_STALE_H` hours is told to the owner once, by each other
+loop, and never taken over: the machine may only be asleep, with work it has
+not pushed. To free the milestone:
+
+```bash
+python3 -I tools/autoloop/core/board.py list
+python3 -I tools/autoloop/core/board.py release M22
+```
+
+`--force` releases a claim that is not silent yet; stop its loop first. A
+loop that finds its claim gone stops before its next run. A released
+milestone whose branch was pushed is taken up from there; work that was
+never pushed stays on the old machine.
+
+**Merging what another loop finished.** The base branch then carries another
+milestone's working files. The merge into the milestone branch keeps this
+milestone's PROGRESS.md and QUESTIONS.md (the other's are in its archive), so
+an edit of these two files on the base branch does not reach a running loop.
+In DECISIONS.md and HISTORY.md it keeps the lines both sides added at one
+place. Every other conflict, and a line both sides changed, is the owner's, as
+without a board.
+
+**Question numbers.** Each claim gets a block of 100 above every block given
+before, so two loops never give one number to two questions.
+
+**What each loop needs of its own:** `LOOP_NAME`, a Telegram bot, and its
+own staging address. Let one loop look after Dependabot
+(`DEPENDABOT_MERGE=ignore` in the others) and one report to Sprintly, whose
+board assumes one milestone at a time in file order. `HOST_LOCK` is for the
+loops of one machine and is not on the board. A reply to a provisional answer that arrives while a loop waits
+for a free milestone is read when it starts the next one; Telegram keeps it
+for a day. When the board cannot be reached, a loop goes on with the
+milestone it has and starts no new one.
+
 ## Fewer reopened tasks, and a gate that fails early
 
 A reopened task costs two more runs, and a milestone whose tasks each passed
@@ -544,13 +613,15 @@ defined.
 | File | Role |
 |---|---|
 | `kickoff.sh` | the loop: settings, stage choice, invocation, the judge, usage-limit wait, no-progress guard, branch; sources `lib/` |
-| `lib/milestone.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh`, `lib/agent_tools.sh` | the milestone's files and pull request; the checks of the pull request and the fix task; Dependabot's pull requests; the staging; the agent tools |
+| `lib/milestone.sh`, `lib/board.sh`, `lib/pr.sh`, `lib/dependabot.sh`, `lib/staging.sh`, `lib/agent_tools.sh` | the milestone's files and pull request; the claim on a milestone when several loops share a project; the checks of the pull request and the fix task; Dependabot's pull requests; the staging; the agent tools |
 | `telegram.sh` | `send <text>`, `status`, `status-text`, `photo`, `video`, `file`; silent no-op without a token |
 | `qa.py` | `list` the open questions, `send` them, `wait` for answers over Telegram (or `--from-file` in tests), `judged` and `judge-log` for the judge's bookkeeping, `provisional`, `poll` and `carry` for provisional answers, `holds` for the tasks the open questions hold |
 | `add_task.py` | writes a task of the wrapper's own into PROGRESS.md: a red Dependabot pull request, an overruled provisional answer |
 | `ci_task.py` | writes the "Make CI green" task into PROGRESS.md when a pull request check fails, and the "Make the gate green" task of a red gate during the milestone; its acceptance is `CI_FIX_ACCEPTANCE` and then the innermost failed make target of each failed job |
 | `progress.py` | reads PROGRESS.md for the wrapper and the status report: a header field, the task counts, the next stage, a task field outside a task, the next task's id and model, the tasks verified; passes over held tasks; reopens a task for the wrapper |
 | `metrics.py` | the loop's indicators over the last hours, from `log/kickoff.log` and the branch's commits: `line` for the status report, `json` |
+| `board.py` | the board of several loops (`BOARD_BRANCH`): `take` a milestone, `watch` the claims, `beat`, and for the owner `list` and `release` |
+| `merge_added.py` | merges DECISIONS.md and HISTORY.md when two milestones added lines at the same place; refuses any other conflict |
 | `heavy.sh` | runs a command under the lock the loops of one machine share (`AUTOLOOP_HOST_LOCK`); without a lock it just runs it |
 | `prompts/run.md` | what every run is told on top of its prompt: work in the foreground; a project's `prompts/run.md` replaces it |
 | `prompts/rules.md` | the rules of every project, told to every run after `prompts/run.md`: cheap checks first, argue a worse idea before building it; always the core's |

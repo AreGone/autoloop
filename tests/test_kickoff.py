@@ -38,6 +38,8 @@ CORE_FILES = (
     "sprintly.py",
     "heavy.sh",
     "metrics.py",
+    "board.py",
+    "merge_added.py",
 )
 # The PROGRESS.md of the project this core is checked out in, when there is one.
 REAL_PROGRESS = CORE.parent.parent.parent / "PROGRESS.md"

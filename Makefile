@@ -9,7 +9,7 @@ lint:
 	ruff format --check .
 
 test:
-	python3 -I -m unittest discover -s tests -p 'test_kickoff.py'
+	python3 -I -m unittest discover -s tests -p 'test_*.py'
 
 test-docker:
-	docker run --rm -v "$(CURDIR)":/work -w /work python:3.12 python3 -I -m unittest discover -s tests -p 'test_kickoff.py'
+	docker run --rm -v "$(CURDIR)":/work -w /work python:3.12 python3 -I -m unittest discover -s tests -p 'test_*.py'

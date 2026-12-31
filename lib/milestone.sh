@@ -190,9 +190,14 @@ write_fresh_progress() {
 # its "Last id used: Q<n>" line: the next question, by the wrapper or by a run, is numbered above it.
 #######################################
 write_fresh_questions() {
-  local carried last
-  carried="$(python3 -I "${HERE}/qa.py" carry 2>/dev/null || true)"
+  local carried="" last
+  # With a board a fresh clone finds the file of another loop's milestone: its open answers are not this loop's.
+  if [[ -z "${BOARD_BRANCH:-}" || -n "${questions_own:-}" ]]; then
+    carried="$(python3 -I "${HERE}/qa.py" carry 2>/dev/null || true)"
+  fi
   last="$(( $(next_question_id) - 1 ))"
+  # The claim's block of question numbers (lib/board.sh) starts above every number another loop may give.
+  if (( ${BOARD_LAST_QUESTION:-0} > last )); then last="${BOARD_LAST_QUESTION}"; fi
   # Everything before the first question heading outside a code fence is the file's header and format
   # (the format example inside the fence stays); the header ends with "(no open questions)" and, once a
   # question has been asked, the "Last id used" line.
@@ -228,19 +233,48 @@ open_pr() {
 }
 
 #######################################
+# Tag a merged milestone (milestone/<id>) and push the tag; a tag that exists is left alone.
+# Arguments:
+#   The milestone id, the commit of the base branch that holds it.
+#######################################
+tag_milestone() {
+  git rev-parse -q --verify "refs/tags/milestone/$1" >/dev/null && return 0
+  git tag -a "milestone/$1" -m "$1 merged: $(milestone_title "$1")" "$2" \
+    && git push -q "${GIT_REMOTE}" "refs/tags/milestone/$1" >> "${RUN_LOG}" 2>&1 || log "tag milestone/$1 not pushed"
+}
+
+#######################################
 # After a merge: update the base branch, reset PROGRESS.md for the next milestone on its own branch.
+# With a board (BOARD_BRANCH) the milestone may have been begun already, by this loop or by one whose claim the
+# owner released: its branch, here or on the remote, is then taken up as it is. The provisional answers carried
+# over are those of the milestone this checkout finished, since the base branch may hold another loop's file.
 # Arguments:
 #   The next milestone id.
 #######################################
 start_next_milestone() {
-  local next="$1" done_ms
+  local next="$1" done_ms own_questions="" questions_own=""
   done_ms="$(progress_field MILESTONE)"
-  git checkout -q "${BASE_BRANCH}" && git pull -q --ff-only "${GIT_REMOTE}" "${BASE_BRANCH}" || { log "cannot update ${BASE_BRANCH}"; return 1; }
-  if ! git rev-parse -q --verify "refs/tags/milestone/${done_ms}" >/dev/null; then
-    git tag -a "milestone/${done_ms}" -m "${done_ms} merged: $(milestone_title "${done_ms}")" \
-      && git push -q "${GIT_REMOTE}" "refs/tags/milestone/${done_ms}" >> "${RUN_LOG}" 2>&1 || log "tag milestone/${done_ms} not pushed"
+  if [[ -n "${BOARD_BRANCH:-}" && "$(git rev-parse --abbrev-ref HEAD)" == "autoloop/${done_ms}" ]]; then
+    own_questions="$(cat "${QUESTIONS}")"
   fi
-  git checkout -q -b "autoloop/${next}" || git checkout -q "autoloop/${next}"
+  git checkout -q "${BASE_BRANCH}" && git pull -q --ff-only "${GIT_REMOTE}" "${BASE_BRANCH}" || { log "cannot update ${BASE_BRANCH}"; return 1; }
+  # With a board a fresh clone may name a milestone that nobody has finished.
+  if [[ -z "${BOARD_BRANCH:-}" || -d "${ARCHIVE_ROOT}/${done_ms}" ]]; then
+    tag_milestone "${done_ms}" HEAD
+  fi
+  if [[ -n "${BOARD_BRANCH:-}" ]] && ! git show-ref --verify --quiet "refs/heads/autoloop/${next}" \
+    && git fetch -q "${GIT_REMOTE}" "refs/heads/autoloop/${next}" 2>/dev/null; then
+    git branch -q "autoloop/${next}" FETCH_HEAD
+  fi
+  git checkout -q -b "autoloop/${next}" 2>/dev/null || git checkout -q "autoloop/${next}" || return 1
+  if [[ -n "${BOARD_BRANCH:-}" && "$(progress_field MILESTONE)" == "${next}" ]]; then
+    log "took up ${next} on autoloop/${next} where it stands"
+    return 0
+  fi
+  if [[ -n "${own_questions}" ]]; then
+    printf '%s\n' "${own_questions}" > "${QUESTIONS}"
+    questions_own=1
+  fi
   write_fresh_questions
   write_fresh_progress "${next}"
   git add PROGRESS.md QUESTIONS.md && git commit -q -m "Start ${next}: $(milestone_title "${next}")"
