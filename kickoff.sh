@@ -23,6 +23,7 @@
 # holds the prompts, autoloop.env, log/ and archive/; nothing is written here.
 # The parts that do not choose stages live in lib/ next to this file and are
 # sourced from it: the milestone's files and pull request (milestone.sh), the
+# claim on a milestone when several loops share a project (board.sh), the
 # checks of a pull request (pr.sh), Dependabot's pull requests (dependabot.sh),
 # the staging (staging.sh) and the aids a run can call (agent_tools.sh); progress.py reads PROGRESS.md and result.py
 # a run's result file for all of them; sprintly.py reports to Sprintly.
@@ -152,6 +153,13 @@ readonly STAGING_MIN_INTERVAL_S="${STAGING_MIN_INTERVAL_S:-0}"
 readonly PR_BODY_MAX_CHARS="${PR_BODY_MAX_CHARS:-60000}"
 readonly GIT_REMOTE="${GIT_REMOTE:-origin}"
 readonly BASE_BRANCH="${BASE_BRANCH:-main}"
+# Several loops on one project: the branch of GIT_REMOTE on which they claim milestones (lib/board.sh, board.py);
+# empty: this loop is the only one. LOOP_NAME is how the board and the messages call it; a claim nobody refreshed
+# for BOARD_STALE_H hours is told to the owner; each loop refreshes its own every BOARD_BEAT_S seconds.
+readonly BOARD_BRANCH="${BOARD_BRANCH:-}"
+readonly LOOP_NAME="${LOOP_NAME:-$(hostname 2>/dev/null || echo loop)}"
+readonly BOARD_STALE_H="${BOARD_STALE_H:-6}"
+readonly BOARD_BEAT_S="${BOARD_BEAT_S:-3600}"
 readonly PERMISSION_MODE="${PERMISSION_MODE:-acceptEdits}"
 # Aids every run can call from its shell (lib/agent_tools.sh), words: web-guidance (the web platform
 # guides of GoogleChrome/modern-web-guidance) and graphify (a graph of the repository's code); empty
@@ -196,6 +204,8 @@ readonly AGENT_TOOLS_CALLS="${LOG_DIR}/agent-tools-calls.log"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=lib/milestone.sh
 source "${HERE}/lib/milestone.sh"
+# shellcheck source=lib/board.sh
+source "${HERE}/lib/board.sh"
 # shellcheck source=lib/pr.sh
 source "${HERE}/lib/pr.sh"
 # shellcheck source=lib/dependabot.sh
@@ -258,6 +268,10 @@ loop_exit() {
     kill "${sprintly_beat_pid}" 2>/dev/null || true
     wait "${sprintly_beat_pid}" 2>/dev/null || true
     sprintly stopped
+  fi
+  if [[ -n "${board_beat_pid:-}" ]]; then
+    kill "${board_beat_pid}" 2>/dev/null || true
+    wait "${board_beat_pid}" 2>/dev/null || true
   fi
   if [[ -n "${STAGING_UP}" ]] && ! (( dry_run )); then
     staging_stop
@@ -765,6 +779,23 @@ check_settings() {
     [[ "${name}" =~ ^[A-Za-z][A-Za-z0-9_-]*$ ]] \
       || { echo "a name in STAGING_SERVICES is letters, digits, _ and -, starting with a letter, got '${name}'" >&2; exit 3; }
   done
+  if [[ -n "${BOARD_BRANCH}" ]]; then
+    if [[ "${BOARD_BRANCH}" == "${BASE_BRANCH}" || "${BOARD_BRANCH}" == autoloop/* ]] \
+      || ! git check-ref-format "refs/heads/${BOARD_BRANCH}"; then
+      echo "BOARD_BRANCH must be a branch of its own, neither ${BASE_BRANCH} nor autoloop/..., got '${BOARD_BRANCH}'" >&2
+      exit 3
+    fi
+    if [[ -n "${AUTOLOOP_BRANCH:-}" ]]; then
+      echo "AUTOLOOP_BRANCH cannot be set with BOARD_BRANCH: each claimed milestone has its own branch" >&2
+      exit 3
+    fi
+    for number in BOARD_STALE_H BOARD_BEAT_S; do
+      if [[ ! "${!number}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "${number} must be a number above 0, got '${!number}'" >&2
+        exit 3
+      fi
+    done
+  fi
   if [[ -n "${STAGING_SERVICES}" && -z "${STAGING_UP}" ]]; then
     echo "STAGING_SERVICES names ${STAGING_SERVICES} but STAGING_UP is empty: set the command that starts them, or empty STAGING_SERVICES" >&2
     exit 3
@@ -843,6 +874,7 @@ main() {
     echo "claude CLI not found (CLAUDE_BIN=${CLAUDE_BIN})" >&2
     exit 3
   fi
+  board_start
   ensure_branch
   resume_stopped
   (( dry_run )) || agent_tools_setup
@@ -855,6 +887,7 @@ main() {
   local stage head_before progress_before rc=0 verified_before unblocked=0
   verified_before="$(python3 -I "${HERE}/progress.py" "${PROGRESS}" verified-count)"
   while (( iteration < MAX_ITERATIONS )); do
+    (( dry_run )) || board_watch "$(progress_field MILESTONE)"
     (( dry_run )) || check_dependabot_prs
     (( dry_run )) || follow_base_branch
     (( dry_run )) || poll_answers
@@ -981,9 +1014,16 @@ main() {
             notify "autoloop: ${done_ms} is reopened while its pull request waited: you overruled a provisional answer. $(tail -1 "${PROGRESS}" | cut -c1-300)"
             continue ;;
         esac
-        next_ms="$(next_milestone "${done_ms}")"
+        if [[ -n "${BOARD_BRANCH}" ]]; then
+          next_ms=""
+          # Tagged here and not with the next milestone: this loop may find none left, or wait long for one.
+          if git fetch -q "${GIT_REMOTE}" "${BASE_BRANCH}" 2>> "${RUN_LOG}"; then tag_milestone "${done_ms}" FETCH_HEAD; fi
+          if board_take ""; then next_ms="${BOARD_MILESTONE}"; fi
+        else
+          next_ms="$(next_milestone "${done_ms}")"
+        fi
         if [[ -z "${next_ms}" ]]; then
-          notify "autoloop: ${done_ms} merged and it was the last milestone in MILESTONES.md. Done."
+          notify "autoloop: ${done_ms} merged and it was the last milestone in MILESTONES.md${BOARD_BRANCH:+ that no other loop has claimed}. Done."
           sprintly sync --status finished --stage "" --detail "${done_ms} merged; it was the last milestone."
           exit 0
         fi

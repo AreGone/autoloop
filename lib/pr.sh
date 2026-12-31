@@ -80,6 +80,42 @@ billing_refused() {
 }
 
 #######################################
+# With a board (BOARD_BRANCH) the base branch carries what other loops finished, so both sides changed the
+# files every milestone writes. In a merge that is not committed yet: PROGRESS.md and QUESTIONS.md stay this
+# milestone's own (the other's are in its archive), and DECISIONS.md and HISTORY.md keep the lines both sides
+# added (merge_added.py).
+# Returns:
+#   0 no conflict is left, 1 the owner has to merge.
+#######################################
+settle_shared_files() {
+  local file stages rc=0
+  if [[ "$(git show "MERGE_HEAD:PROGRESS.md" 2>/dev/null | sed -n 's/^MILESTONE: *//p' | head -1)" != "$(progress_own_milestone)" ]]; then
+    git checkout -q HEAD -- PROGRESS.md QUESTIONS.md || return 1
+  fi
+  stages="$(mktemp -d)"
+  for file in DECISIONS.md HISTORY.md; do
+    [[ -n "$(git ls-files -u -- "${file}")" ]] || continue
+    if git show ":1:${file}" > "${stages}/base" && git show ":2:${file}" > "${stages}/ours" \
+      && git show ":3:${file}" > "${stages}/theirs" \
+      && python3 -I "${HERE}/merge_added.py" "${stages}/ours" "${stages}/base" "${stages}/theirs" > "${stages}/merged"; then
+      cat "${stages}/merged" > "${file}"
+      git add "${file}"
+    else
+      rc=1
+    fi
+  done 2>> "${RUN_LOG}"
+  rm -rf "${stages}"
+  (( rc == 0 )) && [[ -z "$(git ls-files -u)" ]]
+}
+
+#######################################
+# The milestone of the branch's committed PROGRESS.md (the working copy may hold a conflict).
+#######################################
+progress_own_milestone() {
+  git show HEAD:PROGRESS.md | sed -n 's/^MILESTONE: *//p' | head -1
+}
+
+#######################################
 # Merge the base branch into the current (milestone) branch after something landed on it, so the
 # runs build against it and the milestone's pull request stays mergeable. The caller pushes when
 # the branch has a pull request. A conflict is the owner's: the merge is aborted and told.
@@ -95,7 +131,14 @@ merge_base_branch() {
   if git merge-base --is-ancestor "${GIT_REMOTE}/${BASE_BRANCH}" HEAD; then
     return 0
   fi
-  if git merge -q --no-edit -m "Merge ${BASE_BRANCH} into ${branch}: $1" "${GIT_REMOTE}/${BASE_BRANCH}" >> "${RUN_LOG}" 2>&1; then
+  if [[ -n "${BOARD_BRANCH:-}" ]]; then
+    git merge -q --no-commit --no-ff "${GIT_REMOTE}/${BASE_BRANCH}" >> "${RUN_LOG}" 2>&1 || true
+    if git rev-parse -q --verify MERGE_HEAD >/dev/null && settle_shared_files \
+      && git commit -q -m "Merge ${BASE_BRANCH} into ${branch}: $1" >> "${RUN_LOG}" 2>&1; then
+      log "merged ${BASE_BRANCH} into ${branch} ($1)"
+      return 0
+    fi
+  elif git merge -q --no-edit -m "Merge ${BASE_BRANCH} into ${branch}: $1" "${GIT_REMOTE}/${BASE_BRANCH}" >> "${RUN_LOG}" 2>&1; then
     log "merged ${BASE_BRANCH} into ${branch} ($1)"
     return 0
   fi
@@ -233,6 +276,13 @@ merge_milestone_pr() {
     log "merged the pull request of ${milestone} at ${head:0:7} (${MILESTONE_MERGE}): its checks were green"
     notify "autoloop: the pull request for ${milestone} is green and merged (${MILESTONE_MERGE}).${waiting:+ Provisional answers you have not confirmed go with the loop into the next milestone: Q${waiting// /, Q}.}"
     return 0
+  fi
+  # With a board another loop may have merged its milestone since the last look at the base branch, and this
+  # one now conflicts with it: the next pass merges the base branch in, and the new head is merged when green.
+  if [[ -n "${BOARD_BRANCH:-}" ]] && git fetch -q "${GIT_REMOTE}" "${BASE_BRANCH}" 2>> "${RUN_LOG}" \
+    && ! git merge-base --is-ancestor FETCH_HEAD "${head}"; then
+    log "the pull request of ${milestone} at ${head:0:7} was not merged: ${BASE_BRANCH} moved meanwhile; it is merged in first"
+    return 1
   fi
   log "gh pr merge failed on the pull request of ${milestone} at ${head:0:7}; waiting for the merge"
   notify "autoloop: CI is green on the pull request for ${milestone} but the loop could not merge it (a required review, the merge method, or a new commit; see kickoff.log). The merge is yours."
