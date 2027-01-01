@@ -811,7 +811,7 @@ echo '{"is_error": false, "result": "ok"}'
         progress = self.read("PROGRESS.md")
         self.assertTrue(progress.startswith("STATUS: BLOCKED"))
         questions = self.read("QUESTIONS.md")
-        self.assertIn("\n## Q1 (2026-", questions)
+        self.assertRegex(questions, r"\n## Q1 \(\d{4}-")
         self.assertIn("2 task runs ended with no commit. Last result:", questions)
         self.assertIn("\nThe last run said: ok\n", questions)
         self.assertIn(
@@ -1066,7 +1066,7 @@ echo '{"is_error": false, "result": "ok"}'
         self.assertIn("usage limit: sleeping 1s", result.stdout)
         self.assertNotIn("no commit and no PROGRESS.md change", result.stdout)
         self.assert_running_at_the_cap()
-        self.assertNotIn("\n## Q1 (2026-", self.read("QUESTIONS.md"))
+        self.assertNotRegex(self.read("QUESTIONS.md"), r"\n## Q1 \(\d{4}-")
 
     def test_limit_reset_clock_time_becomes_an_epoch(self):
         # The classifier reads "resets 5:20pm (UTC)" as the next 17:20 UTC, within the coming 24 h.
@@ -1522,7 +1522,7 @@ echo '{"is_error": false, "result": "ok"}'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.read("PROGRESS.md").startswith("STATUS: BLOCKED"))
         questions = self.read("QUESTIONS.md")
-        self.assertIn("\n## Q1 (2026-", questions)
+        self.assertRegex(questions, r"\n## Q1 \(\d{4}-")
         self.assertIn("still red on the M1 pull request after 1 fix tasks", questions)
         self.assertIn("blocked, CI red on M1 after 1 fix tasks", git(self.repo, "log", "-1", "--format=%s"))
 
